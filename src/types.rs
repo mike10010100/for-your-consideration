@@ -153,10 +153,14 @@ pub struct PostMeta {
     /// Whether the author self-classified this post as adult / NSFW via `app.bsky.labeler.defs#selfLabels`.
     #[serde(default)]
     pub is_nsfw: bool,
+    /// Whether this entry was synthesized from an interaction AT-URI before an authoritative
+    /// `app.bsky.feed.post` commit was observed (so reply/thread/NSFW metadata is unverified).
+    #[serde(default)]
+    pub is_synthesized: bool,
 }
 
 impl PostMeta {
-    /// Creates a new [`PostMeta`] with a root-safe NSFW flag of `false`.
+    /// Creates an authoritative [`PostMeta`] with a root-safe NSFW flag of `false`.
     #[must_use]
     pub const fn new(
         author_id: u32,
@@ -170,10 +174,11 @@ impl PostMeta {
             parent_id,
             created_at,
             is_nsfw: false,
+            is_synthesized: false,
         }
     }
 
-    /// Creates a new [`PostMeta`] with an explicit author self-label NSFW classification.
+    /// Creates an authoritative [`PostMeta`] with an explicit author self-label NSFW classification.
     #[must_use]
     pub const fn with_nsfw(
         author_id: u32,
@@ -188,6 +193,41 @@ impl PostMeta {
             parent_id,
             created_at,
             is_nsfw,
+            is_synthesized: false,
+        }
+    }
+
+    /// Creates a [`PostMeta`] with explicit NSFW and synthesized-provenance flags.
+    #[must_use]
+    pub const fn with_flags(
+        author_id: u32,
+        root_id: Option<u32>,
+        parent_id: Option<u32>,
+        created_at: u64,
+        is_nsfw: bool,
+        is_synthesized: bool,
+    ) -> Self {
+        Self {
+            author_id,
+            root_id,
+            parent_id,
+            created_at,
+            is_nsfw,
+            is_synthesized,
+        }
+    }
+
+    /// Creates a placeholder [`PostMeta`] synthesized from an interaction AT-URI before an
+    /// authoritative `app.bsky.feed.post` commit arrived.
+    #[must_use]
+    pub const fn synthesized(author_id: u32, created_at: u64) -> Self {
+        Self {
+            author_id,
+            root_id: None,
+            parent_id: None,
+            created_at,
+            is_nsfw: false,
+            is_synthesized: true,
         }
     }
 
@@ -207,6 +247,18 @@ impl PostMeta {
     #[must_use]
     pub const fn is_nsfw(&self) -> bool {
         self.is_nsfw
+    }
+
+    /// Returns `true` if this metadata came from an authoritative `app.bsky.feed.post` commit.
+    #[must_use]
+    pub const fn is_authoritative(&self) -> bool {
+        !self.is_synthesized
+    }
+
+    /// Returns `true` if this metadata was synthesized from an interaction AT-URI without a post commit.
+    #[must_use]
+    pub const fn is_synthesized(&self) -> bool {
+        self.is_synthesized
     }
 }
 
@@ -1203,6 +1255,16 @@ pub struct IngestionVelocityInfo {
     /// Number of active parallel stream slices currently ingesting.
     #[serde(default = "default_active_streams")]
     pub active_streams: u64,
+    /// Maximum observed commit-time lag in seconds across active slices (`now` vs TID commit time).
+    /// Catches upstream Jetstream relay lag even when the server emits current wall-clock `time_us`.
+    #[serde(default)]
+    pub max_commit_lag_seconds: u64,
+    /// Total automatic Jetstream endpoint failovers triggered by commit lag or repeated errors.
+    #[serde(default)]
+    pub endpoint_failover_count: u64,
+    /// Per-slice observed commit-time lag in seconds (ordered by slice index).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slice_commit_lag_seconds: Vec<u64>,
 }
 
 const fn default_active_streams() -> u64 {
@@ -1227,6 +1289,9 @@ impl Default for IngestionVelocityInfo {
             eta_seconds: None,
             speedup_factor: 1.0,
             active_streams: 1,
+            max_commit_lag_seconds: 0,
+            endpoint_failover_count: 0,
+            slice_commit_lag_seconds: Vec::new(),
         }
     }
 }
@@ -2066,6 +2131,9 @@ mod tests {
                 eta_seconds: Some(0),
                 speedup_factor: 35.0,
                 active_streams: 4,
+                max_commit_lag_seconds: 0,
+                endpoint_failover_count: 0,
+                slice_commit_lag_seconds: Vec::new(),
             },
             snapshot: SnapshotStatusInfo {
                 status: "persisted".to_string(),

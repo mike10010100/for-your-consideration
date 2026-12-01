@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{FeedError, Result};
 use crate::types::{CompactEdge, PostMeta, SignalType, TopicCategory};
 
+/// Snapshot metadata flag bit 4 indicating a synthesized placeholder [`PostMeta`] entry
+/// (created from an interaction AT-URI before an authoritative `app.bsky.feed.post` commit arrived).
+pub(crate) const POST_META_FLAG_SYNTHESIZED: u8 = 1 << 4;
+
 /// Encodes an optional [`TopicCategory`] into bits `1..=3` of the snapshot metadata flags byte.
 #[inline]
 #[must_use]
@@ -627,6 +631,34 @@ impl GraphStore {
             }
         }
         self.mutation_counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Atomically records synthesized placeholder metadata for a post from an interaction AT-URI
+    /// **only if** no metadata entry currently exists for `post_id`.
+    ///
+    /// Never overwrites an existing authoritative (or previously synthesized) [`PostMeta`] entry,
+    /// preventing race conditions when `app.bsky.feed.post` and `app.bsky.feed.like` arrive concurrently.
+    pub fn record_synthesized_post_meta(&self, post_id: u32, author_id: u32, created_at: u64) {
+        let inserted = {
+            let p_shard = shard_idx(post_id);
+            let mut guard = self.post_metadata[p_shard].write();
+            if guard.contains_key(&post_id) {
+                false
+            } else {
+                guard.insert(post_id, PostMeta::synthesized(author_id, created_at));
+                true
+            }
+        };
+
+        if inserted {
+            let a_shard = shard_idx(author_id);
+            let mut guard = self.author_posts[a_shard].write();
+            let posts = guard.entry(author_id).or_default();
+            if !posts.contains(&post_id) {
+                posts.push(post_id);
+            }
+            self.mutation_counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Records the content-classified [`TopicCategory`] for a post.
@@ -1507,12 +1539,13 @@ impl GraphStore {
                         let new_parent = meta.parent_id.and_then(|p| id_map.get(&p).copied());
                         new_map.insert(
                             new_pid,
-                            PostMeta::with_nsfw(
+                            PostMeta::with_flags(
                                 new_author,
                                 new_root,
                                 new_parent,
                                 meta.created_at,
                                 meta.is_nsfw,
+                                meta.is_synthesized,
                             ),
                         );
                         let a_shard = shard_idx(new_author);
@@ -2182,7 +2215,13 @@ impl GraphStore {
                 }
                 write_chunk(&meta.created_at.to_le_bytes())?;
                 let topic = self.post_topics[shard_idx(pid)].read().get(&pid).copied();
-                let flags = u8::from(meta.is_nsfw) | encode_topic_flag(topic);
+                let flags = u8::from(meta.is_nsfw)
+                    | encode_topic_flag(topic)
+                    | if meta.is_synthesized {
+                        POST_META_FLAG_SYNTHESIZED
+                    } else {
+                        0
+                    };
                 write_chunk(&[flags])?;
             }
         }

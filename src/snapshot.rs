@@ -849,14 +849,15 @@ pub fn load_snapshot_with_impressions(
         let parent_id = if has_parent { Some(parent_val) } else { None };
 
         let created_at = stream.read_u64()?;
-        let (is_nsfw, topic_opt) = if version >= 5 {
+        let (is_nsfw, topic_opt, is_synthesized) = if version >= 5 {
             let raw_flags = stream.read_u8()?;
             (
                 (raw_flags & 1) != 0,
                 crate::graph::decode_topic_flag(raw_flags),
+                (raw_flags & crate::graph::POST_META_FLAG_SYNTHESIZED) != 0,
             )
         } else {
-            (false, None)
+            (false, None, false)
         };
         if let Some(topic) = topic_opt {
             post_topics.push((pid, topic));
@@ -870,6 +871,7 @@ pub fn load_snapshot_with_impressions(
                 parent_id,
                 created_at,
                 is_nsfw,
+                is_synthesized,
             },
         ));
     }

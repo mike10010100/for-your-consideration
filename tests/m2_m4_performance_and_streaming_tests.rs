@@ -138,6 +138,7 @@ fn test_velocity_pool_cache_invalidation_discipline() {
             parent_id: None,
             created_at: base_time + 60,
             is_nsfw: false,
+            is_synthesized: false,
         },
     ));
     snap.active_recent_posts.push((3, base_time + 60));

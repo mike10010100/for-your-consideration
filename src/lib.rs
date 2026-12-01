@@ -88,22 +88,27 @@ pub mod prelude {
     };
     pub use crate::ingest::{
         apply_event_to_graph, build_jetstream_url, build_subscription_url, classify_post_record,
-        decode_tid_timestamp_secs, is_event_matching_collections, normalize_jetstream_endpoint,
-        parse_at_post_uri, parse_jetstream_frame, parse_jetstream_json, run_reader_reconnect_loop,
-        run_slice_reader_reconnect_loop, BackoffManager, BackoffPolicy, CursorTracker, IngestEvent,
-        IngesterConfig, IngestionStats, IngestionStatsSnapshot, IngestionTracker, JetstreamClient,
-        JetstreamConfig, JetstreamEvent, JetstreamIngester, DEFAULT_CHANNEL_CAPACITY,
+        compute_failover_rewind_cursor_us, decode_tid_timestamp_secs,
+        is_event_matching_collections, normalize_jetstream_endpoint, parse_at_post_uri,
+        parse_jetstream_frame, parse_jetstream_frame_with_meta, parse_jetstream_json,
+        run_reader_reconnect_loop, run_slice_reader_reconnect_loop, BackoffManager, BackoffPolicy,
+        CommitLagDetector, CommitLagEvaluation, CursorTracker, IngestEvent, IngesterConfig,
+        IngestionStats, IngestionStatsSnapshot, IngestionTracker, JetstreamClient, JetstreamConfig,
+        JetstreamEvent, JetstreamIngester, CONSECUTIVE_CONNECT_FAILURES_BEFORE_ROTATE,
+        DEFAULT_CHANNEL_CAPACITY, DEFAULT_COMMIT_LAG_FAILOVER_SECS,
+        DEFAULT_COMMIT_LAG_SUSTAIN_SECS, DEFAULT_COMMIT_LAG_WINDOW_SIZE,
         DEFAULT_INACTIVITY_TIMEOUT_SECS, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_JETSTREAM_ENDPOINTS,
         DEFAULT_JETSTREAM_URL, DEFAULT_MAX_BACKOFF_SECS, DEFAULT_PING_INTERVAL_SECS,
-        MAX_STREAM_SLICES,
+        FAILOVER_REWIND_OVERLAP_SECS, MAX_FAILOVER_REWIND_SECS, MAX_STREAM_SLICES,
     };
     pub use crate::interner::StringInterner;
     pub use crate::preferences::{shard_idx, UserPreferencesStore, PREFERENCE_SHARDS};
     pub use crate::recommender::{
         classify_post, deterministic_topic_fallback, match_creator_seed, match_uri_keywords,
-        ImpressionEntry, ImpressionStore, Recommender, ViewerImpressionHistory,
-        DEFAULT_MAX_IMPRESSIONS_PER_USER, FATIGUE_MIN_FLOOR, FATIGUE_TAU_SECS, FATIGUE_WINDOW_SECS,
-        HARD_SUPPRESSION_WINDOW_SECS, IMPRESSION_SHARDS,
+        should_exclude_by_post_meta, ImpressionEntry, ImpressionStore, Recommender,
+        ViewerImpressionHistory, DEFAULT_MAX_IMPRESSIONS_PER_USER, FATIGUE_MIN_FLOOR,
+        FATIGUE_TAU_SECS, FATIGUE_WINDOW_SECS, HARD_SUPPRESSION_WINDOW_SECS, IMPRESSION_SHARDS,
+        SYNTHESIZED_REPLY_FAIL_CLOSED_WINDOW_SECS,
     };
     pub use crate::server::{
         active_users_shard_idx, create_xrpc_router, handle_delete_preferences,
