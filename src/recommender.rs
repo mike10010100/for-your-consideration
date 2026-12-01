@@ -56,6 +56,42 @@ pub const HARD_SUPPRESSION_WINDOW_SECS: u64 = 30 * 60;
 /// Soft fatigue window: posts served within the last 6 hours (21,600s) receive smooth exponential damping.
 pub const FATIGUE_WINDOW_SECS: u64 = 6 * 3600;
 
+/// Age window (7 days, matching default retention) within which synthesized (unverified)
+/// [`PostMeta`] entries fail closed when `include_replies == false`.
+///
+/// Posts created within the active ingestion window are expected to have authoritative
+/// `app.bsky.feed.post` metadata; if only a synthesized placeholder exists (for example,
+/// because `app.bsky.feed.post` lagged behind `app.bsky.feed.like`), root-only feeds
+/// exclude the post until authoritative metadata arrives.
+pub const SYNTHESIZED_REPLY_FAIL_CLOSED_WINDOW_SECS: u64 = 7 * 86_400;
+
+/// Returns `true` if a candidate post with `meta` must be excluded under the viewer's
+/// reply and NSFW filter dials at `now_secs`.
+///
+/// - When `!dials.include_replies`: excludes confirmed replies and synthesized (unverified)
+///   posts created within [`SYNTHESIZED_REPLY_FAIL_CLOSED_WINDOW_SECS`].
+/// - When `dials.no_nsfw`: excludes confirmed NSFW posts and any synthesized (unverified)
+///   post unconditionally so adult-content filtering always fails closed.
+#[inline]
+#[must_use]
+pub const fn should_exclude_by_post_meta(
+    meta: &PostMeta,
+    dials: &RecommendationDials,
+    now_secs: u64,
+) -> bool {
+    if !dials.include_replies {
+        if meta.is_reply() {
+            return true;
+        }
+        if meta.is_synthesized
+            && now_secs.saturating_sub(meta.created_at) <= SYNTHESIZED_REPLY_FAIL_CLOSED_WINDOW_SECS
+        {
+            return true;
+        }
+    }
+    dials.no_nsfw && (meta.is_nsfw() || meta.is_synthesized)
+}
+
 /// Characteristic time constant (tau) for soft fatigue exponential recovery: 2 hours (7,200s).
 pub const FATIGUE_TAU_SECS: f32 = 2.0 * 3600.0;
 
@@ -1093,18 +1129,9 @@ impl Recommender {
                         return false;
                     }
                 }
-                if !dials.include_replies {
-                    if let Some(meta) = self.graph.get_post_meta(c.post_id) {
-                        if meta.is_reply() {
-                            return false;
-                        }
-                    }
-                }
-                if dials.no_nsfw {
-                    if let Some(meta) = self.graph.get_post_meta(c.post_id) {
-                        if meta.is_nsfw() {
-                            return false;
-                        }
+                if let Some(meta) = self.graph.get_post_meta(c.post_id) {
+                    if should_exclude_by_post_meta(&meta, dials, now_secs) {
+                        return false;
                     }
                 }
                 if let Some(ref seen) = seen_bitmap {
@@ -1948,18 +1975,9 @@ impl Recommender {
                         return false;
                     }
                 }
-                if !dials.include_replies {
-                    if let Some(meta) = self.graph.get_post_meta(c.post_id) {
-                        if meta.is_reply() {
-                            return false;
-                        }
-                    }
-                }
-                if dials.no_nsfw {
-                    if let Some(meta) = self.graph.get_post_meta(c.post_id) {
-                        if meta.is_nsfw() {
-                            return false;
-                        }
+                if let Some(meta) = self.graph.get_post_meta(c.post_id) {
+                    if should_exclude_by_post_meta(&meta, dials, now_secs) {
+                        return false;
                     }
                 }
                 if let Some(ref seen) = seen_bitmap {
@@ -2729,11 +2747,13 @@ impl Recommender {
             let Some(uri) = self.interner.lookup_str(pid) else {
                 continue;
             };
-            let meta = self.resolve_or_synthesize_post_meta(pid, uri.as_str(), now_secs);
-            if !dials.include_replies && meta.is_reply() {
-                continue;
+            if let Some(graph_meta) = self.graph.get_post_meta(pid) {
+                if should_exclude_by_post_meta(&graph_meta, dials, now_secs) {
+                    continue;
+                }
             }
-            if dials.no_nsfw && meta.is_nsfw() {
+            let meta = self.resolve_or_synthesize_post_meta(pid, uri.as_str(), now_secs);
+            if should_exclude_by_post_meta(&meta, dials, now_secs) {
                 continue;
             }
             let author_str = self.interner.lookup_str(meta.author_id);

@@ -36,6 +36,7 @@
 //! assert_eq!(ingester.latest_cursor(), 0);
 //! ```
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -60,10 +61,15 @@ use crate::types::{IngestionVelocityInfo, SignalType, TopicCategory, BLUESKY_EPO
 pub const DEFAULT_JETSTREAM_URL: &str = "wss://jetstream1.us-east.bsky.network/subscribe";
 
 /// Default production Jetstream WebSocket endpoints distributed for parallel multi-stream slicing.
+///
+/// Ordered with alternating regions (`us-east` / `us-west`) so:
+/// 1. Coupled high-priority collections (`app.bsky.feed.like` on slice 0 and `app.bsky.feed.post`
+///    on slice 2) land in the same region by default.
+/// 2. Any single-hop failover rotation `(idx + 1) % len` immediately switches to the opposite region.
 pub const DEFAULT_JETSTREAM_ENDPOINTS: &[&str] = &[
     "wss://jetstream1.us-east.bsky.network/subscribe",
-    "wss://jetstream2.us-east.bsky.network/subscribe",
     "wss://jetstream1.us-west.bsky.network/subscribe",
+    "wss://jetstream2.us-east.bsky.network/subscribe",
     "wss://jetstream2.us-west.bsky.network/subscribe",
 ];
 
@@ -85,12 +91,35 @@ pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 30;
 /// Default keepalive ping interval (30 seconds).
 pub const DEFAULT_PING_INTERVAL_SECS: u64 = 30;
 
+/// Default sustained commit-time skew threshold (seconds) between Jetstream `time_us` and
+/// `ATProto` TID commit timestamps before automatically failing a slice over to a peer endpoint.
+pub const DEFAULT_COMMIT_LAG_FAILOVER_SECS: u64 = 120;
+
+/// Default duration (seconds) that commit-time skew must stay above
+/// [`DEFAULT_COMMIT_LAG_FAILOVER_SECS`] before failing over to a peer endpoint.
+pub const DEFAULT_COMMIT_LAG_SUSTAIN_SECS: u64 = 15;
+
+/// Default sliding window size (number of valid TID commits) used by [`CommitLagDetector`].
+pub const DEFAULT_COMMIT_LAG_WINDOW_SIZE: usize = 32;
+
+/// Maximum cursor rewind depth (12 hours) when failing over from a lagging Jetstream endpoint
+/// to a healthy peer so the peer does not reject an expired cursor.
+pub const MAX_FAILOVER_REWIND_SECS: u64 = 12 * 3600;
+
+/// Safety overlap (60 seconds) subtracted from the lagging slice's representative commit timestamp
+/// when rewinding its cursor onto a healthy peer endpoint.
+pub const FAILOVER_REWIND_OVERLAP_SECS: u64 = 60;
+
+/// Consecutive WebSocket connection errors before rotating a slice to the next endpoint in its pool.
+pub const CONSECUTIVE_CONNECT_FAILURES_BEFORE_ROTATE: u32 = 3;
+
 /// Configuration parameters for the Jetstream WebSocket ingester.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngesterConfig {
     /// Base WebSocket endpoint URL (e.g. `wss://jetstream1.us-east.bsky.network/subscribe`).
     pub jetstream_url: CompactString,
-    /// List of Jetstream endpoint URLs distributed across parallel collection slices.
+    /// List of Jetstream endpoint URLs distributed across parallel collection slices and used as
+    /// the failover pool when a slice detects sustained commit lag or repeated connection errors.
     pub jetstream_endpoints: Vec<CompactString>,
     /// Whether parallel multi-connection collection slicing is enabled (default: true).
     pub parallel_slicing: bool,
@@ -108,6 +137,14 @@ pub struct IngesterConfig {
     pub inactivity_timeout: Duration,
     /// Optional interval for sending keepalive WebSocket pings.
     pub ping_interval: Option<Duration>,
+    /// Commit-time skew threshold in seconds (`time_us - tid_commit_ts`) that triggers automatic
+    /// failover to a peer endpoint when sustained (`0` disables lag-triggered failover).
+    pub commit_lag_failover_secs: u64,
+    /// Minimum duration that commit-time skew must remain above `commit_lag_failover_secs`
+    /// before failing over to a peer endpoint.
+    pub commit_lag_sustain: Duration,
+    /// Number of valid TID commits in the rolling [`CommitLagDetector`] window.
+    pub commit_lag_window_size: usize,
 }
 
 /// Alias for [`IngesterConfig`].
@@ -135,6 +172,9 @@ impl Default for IngesterConfig {
             max_backoff: Duration::from_secs(DEFAULT_MAX_BACKOFF_SECS),
             inactivity_timeout: Duration::from_secs(DEFAULT_INACTIVITY_TIMEOUT_SECS),
             ping_interval: Some(Duration::from_secs(DEFAULT_PING_INTERVAL_SECS)),
+            commit_lag_failover_secs: DEFAULT_COMMIT_LAG_FAILOVER_SECS,
+            commit_lag_sustain: Duration::from_secs(DEFAULT_COMMIT_LAG_SUSTAIN_SECS),
+            commit_lag_window_size: DEFAULT_COMMIT_LAG_WINDOW_SIZE,
         }
     }
 }
@@ -159,13 +199,16 @@ impl IngesterConfig {
         self
     }
 
-    /// Sets the list of Jetstream endpoint URLs for round-robin slice distribution.
+    /// Sets the list of Jetstream endpoint URLs for round-robin slice distribution and failover.
     #[must_use]
     pub fn with_endpoints(mut self, endpoints: Vec<CompactString>) -> Self {
         self.jetstream_endpoints = endpoints
             .into_iter()
             .map(|ep| CompactString::new(normalize_jetstream_endpoint(ep.as_str())))
             .collect();
+        if let Some(first) = self.jetstream_endpoints.first() {
+            self.jetstream_url = first.clone();
+        }
         self
     }
 
@@ -218,6 +261,168 @@ impl IngesterConfig {
         self.ping_interval = ping_interval;
         self
     }
+
+    /// Configures automatic commit-time lag detection and peer endpoint failover parameters.
+    #[must_use]
+    pub fn with_commit_lag_failover(
+        mut self,
+        threshold_secs: u64,
+        sustain: Duration,
+        window_size: usize,
+    ) -> Self {
+        self.commit_lag_failover_secs = threshold_secs;
+        self.commit_lag_sustain = sustain;
+        self.commit_lag_window_size = window_size.max(1);
+        self
+    }
+}
+
+/// Evaluation snapshot emitted by [`CommitLagDetector::observe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitLagEvaluation {
+    /// 10th-percentile skew (`frame_time_secs - tid_commit_secs`) across the rolling window.
+    /// Immune to isolated backdated imports while catching sustained upstream Jetstream lag.
+    pub p10_skew_secs: u64,
+    /// 90th-percentile (freshest non-outlier) TID commit timestamp in the rolling window (unix seconds).
+    pub representative_commit_secs: u64,
+    /// Real wall-clock commit lag (`wall_now_secs - representative_commit_secs`) for telemetry.
+    pub wall_lag_secs: u64,
+    /// Whether skew has exceeded the configured threshold continuously for the sustain duration.
+    pub should_failover: bool,
+}
+
+/// Sliding-window detector that identifies upstream Jetstream relay lag even when the lagging
+/// Jetstream node stamps frames with current wall-clock `time_us`.
+///
+/// Compares each frame's `time_us` against the `ATProto` TID timestamp encoded in `commit.rkey`.
+/// During normal historical backfill replay on a healthy host, both `time_us` and `rkey` are old,
+/// so `skew = frame_secs - tid_secs` stays near zero and never triggers a false failover.
+/// During an upstream relay lag incident, `time_us` is current wall-clock time while `rkey` is
+/// hours old, causing `p10_skew_secs` across the full window to jump sharply.
+#[derive(Debug, Clone)]
+pub struct CommitLagDetector {
+    window: VecDeque<(u64, u64)>,
+    window_size: usize,
+    threshold_secs: u64,
+    sustain: Duration,
+    skew_started_at: Option<Instant>,
+    last_representative_commit_secs: u64,
+}
+
+impl CommitLagDetector {
+    /// Creates a new [`CommitLagDetector`] with the given threshold, sustain window, and sample size.
+    #[must_use]
+    pub fn new(threshold_secs: u64, sustain: Duration, window_size: usize) -> Self {
+        let cap = window_size.max(1);
+        Self {
+            window: VecDeque::with_capacity(cap),
+            window_size: cap,
+            threshold_secs,
+            sustain,
+            skew_started_at: None,
+            last_representative_commit_secs: 0,
+        }
+    }
+
+    /// Returns whether the rolling sample window has reached its configured size.
+    #[must_use]
+    pub fn is_window_full(&self) -> bool {
+        self.window.len() >= self.window_size
+    }
+
+    /// Clears the rolling sample window and sustain timer after a reconnect or failover.
+    pub fn reset_window(&mut self) {
+        self.window.clear();
+        self.skew_started_at = None;
+    }
+
+    /// Returns the most recent representative (90th-percentile) commit timestamp in unix seconds.
+    #[must_use]
+    pub const fn last_representative_commit_secs(&self) -> u64 {
+        self.last_representative_commit_secs
+    }
+
+    /// Records a valid TID commit observation and returns an updated [`CommitLagEvaluation`].
+    ///
+    /// Returns `None` if `frame_time_us == 0` or `commit_tid_secs` falls outside plausible `ATProto`
+    /// bounds (`[BLUESKY_EPOCH_SECS, frame_secs + 3600]`).
+    pub fn observe(
+        &mut self,
+        frame_time_us: u64,
+        commit_tid_secs: u64,
+        wall_now_secs: u64,
+        now_instant: Instant,
+    ) -> Option<CommitLagEvaluation> {
+        if frame_time_us == 0 {
+            return None;
+        }
+        let frame_secs = frame_time_us / 1_000_000;
+        if commit_tid_secs < BLUESKY_EPOCH_SECS || commit_tid_secs > frame_secs.saturating_add(3600)
+        {
+            return None;
+        }
+
+        let skew_secs = frame_secs.saturating_sub(commit_tid_secs);
+        if self.window.len() >= self.window_size {
+            self.window.pop_front();
+        }
+        self.window.push_back((skew_secs, commit_tid_secs));
+
+        let len = self.window.len();
+        let mut skews: Vec<u64> = self.window.iter().map(|&(s, _)| s).collect();
+        skews.sort_unstable();
+        let p10_idx = len / 10;
+        let p10_skew_secs = skews[p10_idx];
+
+        let mut commits: Vec<u64> = self.window.iter().map(|&(_, c)| c).collect();
+        commits.sort_unstable();
+        let p90_idx = len.saturating_sub(1).saturating_sub(len / 10);
+        let representative_commit_secs = commits[p90_idx];
+        self.last_representative_commit_secs = representative_commit_secs;
+
+        let wall_lag_secs = wall_now_secs.saturating_sub(representative_commit_secs);
+
+        let should_failover = if self.threshold_secs > 0
+            && len >= self.window_size
+            && p10_skew_secs >= self.threshold_secs
+        {
+            let started = *self.skew_started_at.get_or_insert(now_instant);
+            now_instant.saturating_duration_since(started) >= self.sustain
+        } else {
+            self.skew_started_at = None;
+            false
+        };
+
+        Some(CommitLagEvaluation {
+            p10_skew_secs,
+            representative_commit_secs,
+            wall_lag_secs,
+            should_failover,
+        })
+    }
+}
+
+/// Computes a safe failover Jetstream cursor in microseconds for a healthy peer endpoint.
+///
+/// Rewinds to `representative_commit_secs - 60s`, clamped to `now_secs - max_rewind_secs` so the
+/// peer does not reject an expired cursor.
+#[must_use]
+pub fn compute_failover_rewind_cursor_us(
+    representative_commit_secs: u64,
+    now_secs: u64,
+    max_rewind_secs: u64,
+) -> Option<u64> {
+    if representative_commit_secs < BLUESKY_EPOCH_SECS {
+        return None;
+    }
+    let floor_secs = now_secs
+        .saturating_sub(max_rewind_secs)
+        .max(BLUESKY_EPOCH_SECS);
+    let target_secs = representative_commit_secs
+        .saturating_sub(FAILOVER_REWIND_OVERLAP_SECS)
+        .max(floor_secs)
+        .min(now_secs);
+    Some(target_secs.saturating_mul(1_000_000))
 }
 
 /// Strongly typed normalized domain event extracted from a Jetstream commit frame.
@@ -303,6 +508,10 @@ pub struct IngestionStats {
     pub active_slices: AtomicU64,
     /// Per-slice monotonic cursor timestamps in microseconds (`time_us`).
     pub slice_cursors: [AtomicU64; MAX_STREAM_SLICES],
+    /// Per-slice observed commit-time lag in seconds (`now_secs - representative_tid_commit_secs`).
+    pub slice_commit_lag_secs: [AtomicU64; MAX_STREAM_SLICES],
+    /// Total automatic Jetstream endpoint failovers triggered by commit lag or repeated errors.
+    pub endpoint_failover_count: AtomicU64,
 }
 
 impl Default for IngestionStats {
@@ -318,24 +527,9 @@ impl Default for IngestionStats {
             backfill_target_cursor_us: AtomicU64::new(0),
             backfill_start_wall_time_us: AtomicU64::new(0),
             active_slices: AtomicU64::new(1),
-            slice_cursors: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ],
+            slice_cursors: std::array::from_fn(|_| AtomicU64::new(0)),
+            slice_commit_lag_secs: std::array::from_fn(|_| AtomicU64::new(0)),
+            endpoint_failover_count: AtomicU64::new(0),
         }
     }
 }
@@ -418,9 +612,51 @@ impl IngestionStats {
         }
     }
 
+    /// Rewinds a specific slice's cursor (e.g., on failover from a skewed Jetstream host or
+    /// targeted post-metadata replay) and lowers the unified safe low watermark accordingly so
+    /// snapshots never leapfrog past an un-replayed gap.
+    pub fn rewind_slice_cursor(&self, slice_idx: usize, cursor_us: u64) {
+        if cursor_us == 0 || slice_idx >= MAX_STREAM_SLICES {
+            return;
+        }
+        self.slice_cursors[slice_idx].store(cursor_us, Ordering::Relaxed);
+        let current_latest = self.latest_cursor_us.load(Ordering::Relaxed);
+        if current_latest == 0 || cursor_us < current_latest {
+            self.latest_cursor_us.store(cursor_us, Ordering::Relaxed);
+        }
+    }
+
+    /// Records the latest observed commit-time lag in seconds for `slice_idx`.
+    pub fn update_slice_commit_lag(&self, slice_idx: usize, lag_secs: u64) {
+        if slice_idx < MAX_STREAM_SLICES {
+            self.slice_commit_lag_secs[slice_idx].store(lag_secs, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns per-slice observed commit-time lag in seconds across all active slices.
+    #[must_use]
+    pub fn slice_commit_lags(&self) -> Vec<u64> {
+        let count =
+            (self.active_slices.load(Ordering::Relaxed) as usize).clamp(1, MAX_STREAM_SLICES);
+        self.slice_commit_lag_secs
+            .iter()
+            .take(count)
+            .map(|a| a.load(Ordering::Relaxed))
+            .collect()
+    }
+
     /// Returns a frozen point-in-time snapshot of current ingestion metrics.
     #[must_use]
     pub fn snapshot(&self) -> IngestionStatsSnapshot {
+        let count =
+            (self.active_slices.load(Ordering::Relaxed) as usize).clamp(1, MAX_STREAM_SLICES);
+        let max_commit_lag_seconds = self
+            .slice_commit_lag_secs
+            .iter()
+            .take(count)
+            .map(|a| a.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
         IngestionStatsSnapshot {
             events_received: self.events_received.load(Ordering::Relaxed),
             events_processed: self.events_processed.load(Ordering::Relaxed),
@@ -432,6 +668,8 @@ impl IngestionStats {
             backfill_target_cursor_us: self.backfill_target_cursor_us.load(Ordering::Relaxed),
             backfill_start_wall_time_us: self.backfill_start_wall_time_us.load(Ordering::Relaxed),
             active_slices: self.active_slices.load(Ordering::Relaxed),
+            max_commit_lag_seconds,
+            endpoint_failover_count: self.endpoint_failover_count.load(Ordering::Relaxed),
         }
     }
 }
@@ -460,6 +698,12 @@ pub struct IngestionStatsSnapshot {
     /// Number of active parallel stream slices.
     #[serde(default = "default_active_slices")]
     pub active_slices: u64,
+    /// Maximum observed commit-time lag in seconds across all active slices.
+    #[serde(default)]
+    pub max_commit_lag_seconds: u64,
+    /// Total automatic Jetstream endpoint failovers triggered.
+    #[serde(default)]
+    pub endpoint_failover_count: u64,
 }
 
 const fn default_active_slices() -> u64 {
@@ -546,7 +790,10 @@ impl IngestionTracker {
 
         let latest_cursor_us = snap.latest_cursor_us;
         let cursor_secs = latest_cursor_us / 1_000_000;
-        let lag_seconds = now_secs.saturating_sub(cursor_secs);
+        let cursor_lag_seconds = now_secs.saturating_sub(cursor_secs);
+        let slice_commit_lag_seconds = self.stats.slice_commit_lags();
+        let max_commit_lag_seconds = snap.max_commit_lag_seconds;
+        let lag_seconds = cursor_lag_seconds.max(max_commit_lag_seconds);
 
         let init_cur = snap.initial_cursor_us;
         let target_cur = snap.backfill_target_cursor_us;
@@ -563,7 +810,8 @@ impl IngestionTracker {
                 let cursor_advanced_secs = covered_us / 1_000_000;
                 let speedup = cursor_advanced_secs as f32 / wall_elapsed_secs as f32;
 
-                let live = lag_seconds <= 60 || latest_cursor_us >= target_cur;
+                let live = max_commit_lag_seconds <= 60
+                    && (cursor_lag_seconds <= 60 || latest_cursor_us >= target_cur);
                 let eta = if live {
                     Some(0)
                 } else if speedup > 0.1 {
@@ -575,7 +823,7 @@ impl IngestionTracker {
 
                 (progress, eta, speedup, live)
             } else {
-                (100.0, None, 1.0, true)
+                (100.0, None, 1.0, max_commit_lag_seconds <= 60)
             };
 
         IngestionVelocityInfo {
@@ -598,6 +846,9 @@ impl IngestionTracker {
             eta_seconds,
             speedup_factor,
             active_streams: snap.active_slices,
+            max_commit_lag_seconds,
+            endpoint_failover_count: snap.endpoint_failover_count,
+            slice_commit_lag_seconds,
         }
     }
 }
@@ -969,13 +1220,16 @@ pub fn classify_post_record(record: &serde_json::Value) -> Option<TopicCategory>
     best_cat
 }
 
-/// Parses a raw Jetstream JSON string into normalized [`JetstreamEvent`]s and timestamp in microseconds.
+/// Parses a raw Jetstream JSON string into normalized [`JetstreamEvent`]s, Jetstream `time_us`,
+/// and the optional `ATProto` TID commit timestamp (unix seconds) decoded from `commit.rkey`.
 ///
 /// Returns `None` if the frame is malformed JSON, not a commit event, an unwanted collection,
 /// or missing required fields.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn parse_jetstream_frame(text: &str) -> Option<(Vec<JetstreamEvent>, u64)> {
+pub fn parse_jetstream_frame_with_meta(
+    text: &str,
+) -> Option<(Vec<JetstreamEvent>, u64, Option<u64>)> {
     let msg: RawJetstreamMessage = match serde_json::from_str(text) {
         Ok(m) => m,
         Err(_) => return None,
@@ -992,6 +1246,7 @@ pub fn parse_jetstream_frame(text: &str) -> Option<(Vec<JetstreamEvent>, u64)> {
     } else {
         BLUESKY_EPOCH_SECS
     };
+    let commit_tid_secs = decode_tid_timestamp_secs(&commit.rkey);
 
     let is_delete = commit.operation.eq_ignore_ascii_case("delete");
 
@@ -1001,7 +1256,7 @@ pub fn parse_jetstream_frame(text: &str) -> Option<(Vec<JetstreamEvent>, u64)> {
             collection: commit.collection,
             rkey: commit.rkey,
         };
-        return Some((vec![event], time_us));
+        return Some((vec![event], time_us, commit_tid_secs));
     }
 
     if !commit.operation.eq_ignore_ascii_case("create") {
@@ -1063,12 +1318,19 @@ pub fn parse_jetstream_frame(text: &str) -> Option<(Vec<JetstreamEvent>, u64)> {
                 stage_post_topic(post_uri.as_str(), topic);
             }
 
+            // Prefer the immutable ATProto TID commit timestamp (bounded against bogus future
+            // rkeys) over Jetstream's `time_us` so lagged relay replays do not stamp hours-old
+            // posts with current wall-clock time.
+            let post_created_at_secs = commit_tid_secs
+                .filter(|&ts| ts >= BLUESKY_EPOCH_SECS && ts <= fallback_secs.saturating_add(3600))
+                .unwrap_or(fallback_secs);
+
             events.push(JetstreamEvent::PostMeta {
                 post_uri,
                 author_did: msg.did.clone(),
                 root_uri,
                 parent_uri,
-                created_at_secs: fallback_secs,
+                created_at_secs: post_created_at_secs,
                 is_nsfw: has_nsfw_self_label(&record),
             });
 
@@ -1099,7 +1361,7 @@ pub fn parse_jetstream_frame(text: &str) -> Option<(Vec<JetstreamEvent>, u64)> {
                         user_did: msg.did,
                         post_uri: CompactString::new(q_uri),
                         signal: SignalType::Quote,
-                        timestamp_secs: fallback_secs,
+                        timestamp_secs: post_created_at_secs,
                     });
                 }
             }
@@ -1132,8 +1394,17 @@ pub fn parse_jetstream_frame(text: &str) -> Option<(Vec<JetstreamEvent>, u64)> {
     if events.is_empty() {
         None
     } else {
-        Some((events, time_us))
+        Some((events, time_us, commit_tid_secs))
     }
+}
+
+/// Parses a raw Jetstream JSON string into normalized [`JetstreamEvent`]s and timestamp in microseconds.
+///
+/// Returns `None` if the frame is malformed JSON, not a commit event, an unwanted collection,
+/// or missing required fields.
+#[must_use]
+pub fn parse_jetstream_frame(text: &str) -> Option<(Vec<JetstreamEvent>, u64)> {
+    parse_jetstream_frame_with_meta(text).map(|(events, time_us, _)| (events, time_us))
 }
 
 /// Parses a Jetstream JSON string into a single primary [`JetstreamEvent`].
@@ -1163,7 +1434,7 @@ pub fn apply_event_to_graph(event: &JetstreamEvent, interner: &StringInterner, g
                     let created_at = decode_tid_timestamp_secs(rkey)
                         .filter(|&ts| ts <= timestamp_secs.saturating_add(3600))
                         .unwrap_or(*timestamp_secs);
-                    graph.record_post_meta(pid, aid, None, None, created_at);
+                    graph.record_synthesized_post_meta(pid, aid, created_at);
                 }
             }
             graph.record_interaction(uid, pid, *signal, *timestamp_secs);
@@ -1266,7 +1537,9 @@ fn partition_collections_into_slices(wanted: &[CompactString]) -> Vec<Vec<Compac
                 .iter_mut()
                 .find(|s| s.iter().any(|c| c == "app.bsky.graph.follow"))
             {
-                follow_slice.push(col.clone());
+                if !follow_slice.iter().any(|c| c == col) {
+                    follow_slice.push(col.clone());
+                }
                 continue;
             }
         }
@@ -1322,6 +1595,34 @@ impl JetstreamIngester {
         cloned
     }
 
+    /// Rewinds the initial cursor for ONLY the `app.bsky.feed.post` slice (or slice 0 when single-stream)
+    /// to `replay_cursor_us` if it is earlier than that slice's current cursor.
+    ///
+    /// Useful for targeted post-metadata gap repair without replaying high-volume like/repost streams.
+    pub fn apply_post_meta_replay_cursor(&self, replay_cursor_us: u64) {
+        if replay_cursor_us == 0 {
+            return;
+        }
+        let slices = partition_collections_into_slices(&self.config.wanted_collections);
+        if self.config.parallel_slicing && slices.len() > 1 {
+            let slice_count = slices.len().min(MAX_STREAM_SLICES);
+            self.stats.set_slice_count(slice_count);
+            for (slice_idx, cols) in slices.iter().take(slice_count).enumerate() {
+                if cols.iter().any(|c| c == "app.bsky.feed.post") {
+                    let current = self.stats.slice_cursors[slice_idx].load(Ordering::Relaxed);
+                    if current == 0 || replay_cursor_us < current {
+                        self.stats.rewind_slice_cursor(slice_idx, replay_cursor_us);
+                    }
+                }
+            }
+        } else {
+            let current = self.stats.slice_cursors[0].load(Ordering::Relaxed);
+            if current == 0 || replay_cursor_us < current {
+                self.stats.rewind_slice_cursor(0, replay_cursor_us);
+            }
+        }
+    }
+
     /// Returns a reference to the shared ingestion metrics.
     #[must_use]
     pub const fn stats(&self) -> &Arc<IngestionStats> {
@@ -1372,18 +1673,18 @@ impl JetstreamIngester {
             let slice_count = slices.len().min(MAX_STREAM_SLICES);
             self.stats.set_slice_count(slice_count);
 
+            let pool: Vec<CompactString> = if self.config.jetstream_endpoints.is_empty() {
+                vec![self.config.jetstream_url.clone()]
+            } else {
+                self.config.jetstream_endpoints.clone()
+            };
+
             for (slice_idx, slice_collections) in slices.into_iter().take(slice_count).enumerate() {
-                let endpoint = if self.config.jetstream_endpoints.is_empty() {
-                    self.config.jetstream_url.clone()
-                } else {
-                    self.config.jetstream_endpoints
-                        [slice_idx % self.config.jetstream_endpoints.len()]
-                    .clone()
-                };
+                let endpoint = pool[slice_idx % pool.len()].clone();
 
                 let slice_config = IngesterConfig {
-                    jetstream_url: endpoint.clone(),
-                    jetstream_endpoints: vec![endpoint],
+                    jetstream_url: endpoint,
+                    jetstream_endpoints: pool.clone(),
                     parallel_slicing: false,
                     wanted_collections: slice_collections,
                     initial_cursor: self.config.initial_cursor,
@@ -1392,6 +1693,9 @@ impl JetstreamIngester {
                     max_backoff: self.config.max_backoff,
                     inactivity_timeout: self.config.inactivity_timeout,
                     ping_interval: self.config.ping_interval,
+                    commit_lag_failover_secs: self.config.commit_lag_failover_secs,
+                    commit_lag_sustain: self.config.commit_lag_sustain,
+                    commit_lag_window_size: self.config.commit_lag_window_size,
                 };
 
                 let tx_slice = tx.clone();
@@ -1562,7 +1866,8 @@ pub async fn run_reader_reconnect_loop(
     run_slice_reader_reconnect_loop(0, config, tx, stats, cancel).await
 }
 
-/// Internal loop for a single slice WebSocket reader with reconnect backoff and watchdog.
+/// Internal loop for a single slice WebSocket reader with reconnect backoff, watchdog,
+/// commit-time lag detection, and automatic failover across the configured Jetstream endpoint pool.
 #[allow(clippy::too_many_lines)]
 pub async fn run_slice_reader_reconnect_loop(
     slice_idx: usize,
@@ -1573,7 +1878,37 @@ pub async fn run_slice_reader_reconnect_loop(
 ) -> Result<()> {
     let mut backoff = BackoffManager::new(config.initial_backoff, config.max_backoff);
 
+    // Build deduplicated failover endpoint pool, starting at the slice's assigned primary endpoint.
+    let mut endpoint_pool: Vec<CompactString> = Vec::new();
+    for ep in &config.jetstream_endpoints {
+        let normalized = CompactString::new(normalize_jetstream_endpoint(ep.as_str()));
+        if !normalized.is_empty() && !endpoint_pool.contains(&normalized) {
+            endpoint_pool.push(normalized);
+        }
+    }
+    let primary_endpoint =
+        CompactString::new(normalize_jetstream_endpoint(config.jetstream_url.as_str()));
+    let mut current_endpoint_idx = if endpoint_pool.is_empty() {
+        endpoint_pool.push(primary_endpoint);
+        0
+    } else {
+        endpoint_pool
+            .iter()
+            .position(|ep| ep == primary_endpoint)
+            .unwrap_or(0)
+    };
+
+    let mut consecutive_connect_failures: u32 = 0;
+    let mut consecutive_lag_failovers: usize = 0;
+    let mut lag_detector = CommitLagDetector::new(
+        config.commit_lag_failover_secs,
+        config.commit_lag_sustain,
+        config.commit_lag_window_size,
+    );
+
     while !cancel.is_cancelled() {
+        let active_endpoint = endpoint_pool[current_endpoint_idx].clone();
+
         let slice_cursor = if slice_idx < MAX_STREAM_SLICES {
             stats.slice_cursors[slice_idx].load(Ordering::Relaxed)
         } else {
@@ -1592,7 +1927,7 @@ pub async fn run_slice_reader_reconnect_loop(
         };
 
         let url = build_subscription_url(
-            config.jetstream_url.as_str(),
+            active_endpoint.as_str(),
             &config.wanted_collections,
             cursor_opt,
         );
@@ -1613,6 +1948,25 @@ pub async fn run_slice_reader_reconnect_loop(
                     Ok(conn) => conn,
                     Err(err) => {
                         stats.reconnect_count.fetch_add(1, Ordering::Relaxed);
+                        consecutive_connect_failures = consecutive_connect_failures.saturating_add(1);
+                        if endpoint_pool.len() > 1
+                            && consecutive_connect_failures >= CONSECUTIVE_CONNECT_FAILURES_BEFORE_ROTATE
+                        {
+                            let next_idx = (current_endpoint_idx + 1) % endpoint_pool.len();
+                            let next_ep = &endpoint_pool[next_idx];
+                            stats.endpoint_failover_count.fetch_add(1, Ordering::Relaxed);
+                            warn!(
+                                slice_idx = slice_idx,
+                                from_endpoint = %active_endpoint,
+                                to_endpoint = %next_ep,
+                                consecutive_failures = consecutive_connect_failures,
+                                "Jetstream connection to {url} failed ({err}); rotating slice to peer endpoint"
+                            );
+                            current_endpoint_idx = next_idx;
+                            consecutive_connect_failures = 0;
+                            backoff.reset();
+                            continue;
+                        }
                         let delay = backoff.next_backoff();
                         warn!(slice_idx = slice_idx, "Jetstream connection to {url} failed: {err}. Retrying in {delay:?}");
                         tokio::select! {
@@ -1624,6 +1978,8 @@ pub async fn run_slice_reader_reconnect_loop(
             }
         };
 
+        consecutive_connect_failures = 0;
+        lag_detector.reset_window();
         info!(
             slice_idx = slice_idx,
             "Connected to Jetstream WebSocket: {url}"
@@ -1632,6 +1988,7 @@ pub async fn run_slice_reader_reconnect_loop(
         let mut ping_interval = config
             .ping_interval
             .map(|d| tokio::time::interval_at(Instant::now() + d, d));
+        let mut immediate_failover_reconnect = false;
 
         loop {
             let timeout_duration = config.inactivity_timeout;
@@ -1679,7 +2036,74 @@ pub async fn run_slice_reader_reconnect_loop(
                                     stats.events_received.fetch_add(1, Ordering::Relaxed);
                                     stats.bytes_received.fetch_add(text.len() as u64, Ordering::Relaxed);
 
-                                    if let Some((events, time_us)) = parse_jetstream_frame(&text) {
+                                    if let Some((events, time_us, commit_tid_secs)) =
+                                        parse_jetstream_frame_with_meta(&text)
+                                    {
+                                        let mut triggered_failover = false;
+                                        if let Some(tid_secs) = commit_tid_secs {
+                                            if let Some(eval) = lag_detector.observe(
+                                                time_us,
+                                                tid_secs,
+                                                now_secs,
+                                                last_activity,
+                                            ) {
+                                                stats.update_slice_commit_lag(
+                                                    slice_idx,
+                                                    eval.wall_lag_secs,
+                                                );
+
+                                                if eval.should_failover && endpoint_pool.len() > 1 {
+                                                    let next_idx = (current_endpoint_idx + 1)
+                                                        % endpoint_pool.len();
+                                                    let next_ep = &endpoint_pool[next_idx];
+                                                    let rewind_cursor_us =
+                                                        compute_failover_rewind_cursor_us(
+                                                            eval.representative_commit_secs,
+                                                            now_secs,
+                                                            MAX_FAILOVER_REWIND_SECS,
+                                                        );
+                                                    if let Some(rewind_us) = rewind_cursor_us {
+                                                        stats.rewind_slice_cursor(
+                                                            slice_idx,
+                                                            rewind_us,
+                                                        );
+                                                    }
+                                                    stats
+                                                        .endpoint_failover_count
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    stats
+                                                        .reconnect_count
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    warn!(
+                                                        slice_idx = slice_idx,
+                                                        from_endpoint = %active_endpoint,
+                                                        to_endpoint = %next_ep,
+                                                        p10_skew_secs = eval.p10_skew_secs,
+                                                        wall_lag_secs = eval.wall_lag_secs,
+                                                        rewind_cursor_us = ?rewind_cursor_us,
+                                                        "Detected sustained Jetstream commit-time lag; failing over slice to peer endpoint"
+                                                    );
+                                                    current_endpoint_idx = next_idx;
+                                                    consecutive_lag_failovers =
+                                                        consecutive_lag_failovers.saturating_add(1);
+                                                    immediate_failover_reconnect =
+                                                        consecutive_lag_failovers
+                                                            < endpoint_pool.len();
+                                                    triggered_failover = true;
+                                                } else if lag_detector.is_window_full()
+                                                    && eval.p10_skew_secs
+                                                        < config.commit_lag_failover_secs
+                                                {
+                                                    consecutive_lag_failovers = 0;
+                                                }
+                                            }
+                                        }
+
+                                        if triggered_failover {
+                                            let _ = ws_stream.close(None).await;
+                                            break;
+                                        }
+
                                         if time_us > 0 {
                                             stats.update_slice_cursor(slice_idx, time_us);
                                         }
@@ -1735,6 +2159,11 @@ pub async fn run_slice_reader_reconnect_loop(
                     }
                 }
             }
+        }
+
+        if immediate_failover_reconnect {
+            backoff.reset();
+            continue;
         }
 
         // Connection dropped or closed, sleep backoff duration before retrying

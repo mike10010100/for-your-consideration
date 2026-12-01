@@ -142,29 +142,37 @@ async fn main() -> Result<()> {
         .and_then(|h| h.parse::<u64>().ok())
         .unwrap_or(12);
 
+    let post_meta_replay_hours: u64 = std::env::var("POST_META_REPLAY_HOURS")
+        .ok()
+        .and_then(|h| h.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
     let parallel_slicing = std::env::var("PARALLEL_SLICING")
         .or_else(|_| std::env::var("PARALLEL_STREAMS"))
         .or_else(|_| std::env::var("ENABLE_PARALLEL_SLICING"))
         .map_or(true, |v| v != "false" && v != "0");
 
-    let jetstream_endpoints: Vec<CompactString> = std::env::var("JETSTREAM_ENDPOINTS").map_or_else(
-        |_| {
-            if std::env::var("JETSTREAM_URL").is_ok() {
-                vec![CompactString::new(&jetstream_url)]
-            } else {
-                DEFAULT_JETSTREAM_ENDPOINTS
-                    .iter()
-                    .map(|&ep| CompactString::new(ep))
-                    .collect()
-            }
-        },
-        |eps| {
+    let parsed_endpoints: Vec<CompactString> = std::env::var("JETSTREAM_ENDPOINTS")
+        .ok()
+        .map_or_default(|eps| {
             eps.split(',')
                 .map(|s| CompactString::new(s.trim()))
                 .filter(|s| !s.is_empty())
                 .collect()
-        },
-    );
+        });
+
+    let jetstream_endpoints: Vec<CompactString> = if parsed_endpoints.is_empty() {
+        if std::env::var("JETSTREAM_URL").is_ok() {
+            vec![CompactString::new(&jetstream_url)]
+        } else {
+            DEFAULT_JETSTREAM_ENDPOINTS
+                .iter()
+                .map(|&ep| CompactString::new(ep))
+                .collect()
+        }
+    } else {
+        parsed_endpoints
+    };
 
     let ingester_config = IngesterConfig {
         jetstream_url: CompactString::new(&jetstream_url),
@@ -559,6 +567,17 @@ async fn main() -> Result<()> {
                 };
 
                 let ingester_task = boot_ingester.with_initial_cursor(effective_cursor);
+                if post_meta_replay_hours > 0 {
+                    let post_replay_us = now_epoch_secs
+                        .saturating_sub(post_meta_replay_hours.saturating_mul(3600))
+                        .saturating_mul(1_000_000);
+                    info!(
+                        post_meta_replay_hours = post_meta_replay_hours,
+                        post_replay_cursor_us = post_replay_us,
+                        "Rewinding app.bsky.feed.post slice cursor for targeted post-metadata replay"
+                    );
+                    ingester_task.apply_post_meta_replay_cursor(post_replay_us);
+                }
                 info!("Starting Jetstream real-time firehose consumer...");
                 if let Err(e) = ingester_task.run(boot_cancel).await {
                     error!("Jetstream ingester error: {e}");

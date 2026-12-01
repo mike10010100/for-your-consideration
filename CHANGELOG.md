@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.11] - 2026-12-01
+
+### Fixed
+
+- **Synthesized `PostMeta` Provenance & Fail-Closed Reply/NSFW Filtering (`src/types.rs`, `src/graph.rs`, `src/snapshot.rs`, `src/ingest.rs`, `src/recommender.rs`)**:
+  - Added `PostMeta::is_synthesized` (zero extra heap/RAM via existing struct padding; persisted backward-compatibly in bit 4 of Snapshot v5 metadata flags and preserved across compaction) and atomic `GraphStore::record_synthesized_post_meta` so interaction-synthesized placeholders can never clobber authoritative `app.bsky.feed.post` metadata.
+  - Hardened `should_exclude_by_post_meta` across live recommendations, preview recommendations, and Tier 3 velocity pool traversal so synthesized (unverified) posts created within the active 7-day retention window fail closed when `include_replies == false`, and synthesized posts always fail closed when `no_nsfw == true` — preventing cross-slice races or upstream Jetstream lag from leaking replies or unverified NSFW posts.
+- **True Commit-Time Lag Detection, Automatic Jetstream Endpoint Failover & Accurate Post Timestamps (`src/ingest.rs`, `src/types.rs`, `src/main.rs`)**:
+  - Added `CommitLagDetector` comparing Jetstream `time_us` against ATProto TID commit timestamps (`commit.rkey`) using rolling 10th/90th percentiles so upstream relay lag (even when a Jetstream node emits current wall-clock `time_us`) is detected without false positives from backdated imports or historical backfill replay.
+  - Passed the full Jetstream endpoint pool to every slice reader and added automatic failover on sustained commit-time lag (`>= 120s` for `15s` across 32 TID commits) or repeated connection errors (`>= 3`), automatically rewinding the slice cursor to `representative_commit_secs - 60s` (bounded to 12h) so the healthy peer replays the missed gap.
+  - Reordered `DEFAULT_JETSTREAM_ENDPOINTS` with alternating regions (`us-east1`, `us-west1`, `us-east2`, `us-west2`) so `like` and `post` share `us-east` by default and single-hop failover immediately crosses regions.
+  - Used validated TID commit timestamps instead of raw Jetstream `time_us` for `PostMeta.created_at_secs` and `SignalType::Quote` timestamps so lagged replays cannot stamp hours-old posts as brand new.
+  - Exposed `max_commit_lag_seconds`, `endpoint_failover_count`, and `slice_commit_lag_seconds` in `IngestionVelocityInfo` (`/api/telemetry`), folding commit lag into `lag_seconds` and `is_live`.
+  - Fixed duplicate `app.bsky.graph.block` query parameter emission in `partition_collections_into_slices`, fixed empty `JETSTREAM_ENDPOINTS` env fallback in `src/main.rs`, and added optional `POST_META_REPLAY_HOURS` env var for targeted post-metadata gap repair on startup.
+
+---
+
 ## [0.7.10] - 2026-11-28
 
 ### Security & Dependencies
