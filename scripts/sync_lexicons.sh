@@ -11,6 +11,7 @@ FILES=(
   "app/bsky/feed/getFeedSkeleton.json"
   "app/bsky/feed/defs.json"
   "app/bsky/feed/describeFeedGenerator.json"
+  "app/bsky/feed/sendInteractions.json"
 )
 
 echo "==> Fetching official AT Protocol Lexicon schemas from ${UPSTREAM_BASE}..."

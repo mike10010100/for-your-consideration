@@ -304,14 +304,16 @@ async fn test_adversarial_read_only_impression_isolation_contract() {
     let served_count = skeleton.feed.len();
     assert!(served_count > 0);
 
-    // Assert that XRPC request DID record impressions
+    // Assert that XRPC request DID record impressions (capped at FALLBACK_PAGE1_IMPRESSION_CAP on Page 1
+    // for non-sendInteractions clients to protect below-the-fold unseen posts from Home-click burn)
+    let expected_recorded = served_count.min(FALLBACK_PAGE1_IMPRESSION_CAP);
     let post_xrpc_impressions = state
         .recommender
         .impression_store
         .get_viewer_impression_count(target_uid);
     assert_eq!(
-        post_xrpc_impressions, served_count,
-        "Production XRPC request should have recorded exactly {served_count} impressions"
+        post_xrpc_impressions, expected_recorded,
+        "Production XRPC Page-1 fallback should have recorded {expected_recorded} impressions (served {served_count})"
     );
 
     // Subsequent XRPC request should now hard-suppress previously served posts

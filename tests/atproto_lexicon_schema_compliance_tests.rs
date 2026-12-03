@@ -39,6 +39,8 @@ const GET_FEED_SKELETON_LEXICON_STR: &str =
 const DEFS_LEXICON_STR: &str = include_str!("../lexicons/app/bsky/feed/defs.json");
 const DESCRIBE_FEED_GEN_LEXICON_STR: &str =
     include_str!("../lexicons/app/bsky/feed/describeFeedGenerator.json");
+const SEND_INTERACTIONS_LEXICON_STR: &str =
+    include_str!("../lexicons/app/bsky/feed/sendInteractions.json");
 
 /// Dynamic validator that checks responses against official `ATProto` Lexicon JSON schemas.
 #[derive(Debug)]
@@ -46,6 +48,7 @@ struct OfficialLexiconValidator {
     get_feed_skeleton: Value,
     defs: Value,
     describe_feed_generator: Value,
+    send_interactions: Value,
 }
 
 impl OfficialLexiconValidator {
@@ -56,6 +59,8 @@ impl OfficialLexiconValidator {
             defs: serde_json::from_str(DEFS_LEXICON_STR).expect("Valid defs.json"),
             describe_feed_generator: serde_json::from_str(DESCRIBE_FEED_GEN_LEXICON_STR)
                 .expect("Valid describeFeedGenerator.json"),
+            send_interactions: serde_json::from_str(SEND_INTERACTIONS_LEXICON_STR)
+                .expect("Valid sendInteractions.json"),
         }
     }
 
@@ -249,6 +254,28 @@ impl OfficialLexiconValidator {
                     "links object contains disallowed key '{key}'"
                 );
             }
+        }
+    }
+
+    /// Dynamically validates a `sendInteractions` response against official Lexicon rules.
+    fn validate_send_interactions_response(&self, response_json: &Value) {
+        let root_obj = response_json
+            .as_object()
+            .expect("Root sendInteractions response must be a JSON object");
+
+        let schema = &self.send_interactions["defs"]["main"]["output"]["schema"];
+        let allowed_top_keys: HashSet<&str> = schema["properties"]
+            .as_object()
+            .expect("sendInteractions output schema properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        for key in root_obj.keys() {
+            assert!(
+                allowed_top_keys.contains(key.as_str()),
+                "sendInteractions response contains disallowed key '{key}'. Allowed: {allowed_top_keys:?}"
+            );
         }
     }
 }
@@ -471,6 +498,61 @@ async fn test_schema_xrpc_standard_error_payload_invariants() {
         root_obj["message"].is_string(),
         "'message' description must be a string"
     );
+}
+
+#[tokio::test]
+async fn test_schema_send_interactions_dynamic_lexicon_compliance() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    let (router, _graph, _interner, _now) = setup_test_app();
+    let validator = OfficialLexiconValidator::new();
+
+    let header_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let payload_json = serde_json::json!({
+        "iss": "did:plc:alice",
+        "aud": "did:web:feed.example.com",
+        "lxm": "app.bsky.feed.sendInteractions",
+        "exp": now_secs + 300
+    });
+    let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json.to_string().as_bytes());
+    let jwt = format!("{header_b64}.{payload_b64}.sig");
+
+    // Mirrors real Bluesky social-app payload including extra `viewContext` field.
+    let body = serde_json::json!({
+        "feed": "at://did:web:feed.example.com/app.bsky.feed.generator/for-your-consideration",
+        "interactions": [
+            {
+                "item": "at://did:plc:alice/app.bsky.feed.post/post1",
+                "event": "app.bsky.feed.defs#interactionSeen",
+                "viewContext": "feed"
+            },
+            {
+                "item": "at://did:plc:bob/app.bsky.feed.post/post2",
+                "event": "app.bsky.feed.defs#requestLess"
+            }
+        ]
+    });
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/app.bsky.feed.sendInteractions")
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body_bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let root: Value = serde_json::from_slice(&body_bytes).expect("Valid JSON response");
+    validator.validate_send_interactions_response(&root);
+    assert_eq!(root, serde_json::json!({}));
 }
 
 proptest! {
