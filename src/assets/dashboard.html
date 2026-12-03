@@ -644,7 +644,7 @@ Publish an <code style="font-family: var(--font-mono); font-size: 0.74rem;">app.
 </div>
 <div class="dial-control">
 <label for="publish-feed-desc" class="dial-label">Description</label>
-<textarea id="publish-feed-desc" class="search-input" rows="3" style="resize: vertical;">Personalized algorithmic recommendation feed engine powered by multi-signal graph collaborative filtering, anti-fatigue decay, and serendipity exploration (homage to For You).</textarea>
+<textarea id="publish-feed-desc" class="search-input" rows="3" style="resize: vertical;">Personalized algorithmic recommendation feed engine powered by multi-signal graph collaborative filtering, anti-fatigue decay, and serendipity exploration (homage to For You). Customize your algorithm dials at https://fyc.mike10010100.com/dashboard</textarea>
 </div>
 <div class="dial-control">
 <label for="publish-service-did" class="dial-label">Service DID (Feed Host)</label>
@@ -2238,6 +2238,12 @@ elements.btnSubmitPublishFeed.textContent = 'Confirm & Publish';
 }
 const serviceDid = state.serviceDid || `did:web:${window.location.hostname || 'localhost'}`;
 if (elements.publishServiceDid) elements.publishServiceDid.value = serviceDid;
+if (elements.publishFeedDesc && !elements.publishFeedDesc.dataset.userEdited) {
+const feedHost = serviceDid.startsWith('did:web:') ? serviceDid.slice('did:web:'.length) : (window.location.hostname || '');
+if (feedHost && feedHost !== 'localhost' && feedHost !== '127.0.0.1') {
+elements.publishFeedDesc.value = `Personalized algorithmic recommendation feed engine powered by multi-signal graph collaborative filtering, anti-fatigue decay, and serendipity exploration (homage to For You). Customize your algorithm dials at https://${feedHost}/dashboard`;
+}
+}
 if (elements.publishFeedModal) elements.publishFeedModal.classList.add('active');
 }
 function closePublishFeedModal() {
@@ -2669,6 +2675,11 @@ if (elements.btnCancelPublish) elements.btnCancelPublish.addEventListener('click
 if (elements.publishFeedModal) {
 elements.publishFeedModal.addEventListener('click', (e) => {
 if (e.target === elements.publishFeedModal) closePublishFeedModal();
+});
+}
+if (elements.publishFeedDesc) {
+elements.publishFeedDesc.addEventListener('input', () => {
+elements.publishFeedDesc.dataset.userEdited = '1';
 });
 }
 if (elements.publishFeedForm) elements.publishFeedForm.addEventListener('submit', handlePublishFeedSubmit);
