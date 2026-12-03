@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Dashboard Publish Feed Default Description (`src/assets/dashboard.html`, `tests/dashboard_oauth_spa_tests.rs`)**:
   - Restored the `"Customize your algorithm dials at https://<host>/dashboard"` sentence in `#publish-feed-desc` (accidentally dropped in the `v0.7.6` UI redesign) and dynamically populated `<host>` from the active `serviceDid` when opening the Publish Feed modal unless the user has manually edited the field.
+- **Upstream Lexicon Sync (`lexicons/app/bsky/feed/defs.json`)**:
+  - Synchronized upstream Bluesky `app.bsky.feed.defs` Lexicon addition (`editedAt` field on `postView`).
 
 ---
 
