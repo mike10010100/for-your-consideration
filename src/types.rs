@@ -1322,6 +1322,55 @@ pub struct InternerTelemetryInfo {
     pub total_interned_strings: usize,
 }
 
+/// An individual client-reported feed interaction (`app.bsky.feed.defs#interaction`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FeedInteractionItem {
+    /// AT-URI of the target post interacted with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<CompactString>,
+    /// Lexicon interaction token (e.g. `app.bsky.feed.defs#interactionSeen`, `app.bsky.feed.defs#requestLess`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<CompactString>,
+    /// Optional context echoed back from `getFeedSkeleton`.
+    #[serde(
+        default,
+        rename = "feedContext",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub feed_context: Option<CompactString>,
+    /// Optional request identifier echoed back from `getFeedSkeleton`.
+    #[serde(default, rename = "reqId", skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<CompactString>,
+}
+
+/// Request payload for `POST /xrpc/app.bsky.feed.sendInteractions`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SendInteractionsRequest {
+    /// Optional AT-URI of the target feed generator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<CompactString>,
+    /// Batch of client-reported interaction events.
+    #[serde(default)]
+    pub interactions: Vec<FeedInteractionItem>,
+}
+
+/// Empty JSON object response for `POST /xrpc/app.bsky.feed.sendInteractions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SendInteractionsResponse {}
+
+/// Processing summary returned by [`crate::recommender::Recommender::apply_client_interactions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClientInteractionSummary {
+    /// Total interaction entries inspected (after batch capping).
+    pub received: usize,
+    /// Number of newly recorded viewport/engagement seen impressions.
+    pub seen_recorded: usize,
+    /// Number of explicit `requestLess` suppressions recorded.
+    pub request_less_recorded: usize,
+    /// Number of entries ignored because the post URI was missing or not indexed in the graph.
+    pub unknown_items: usize,
+}
+
 /// Impression store anti-fatigue memory telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImpressionTelemetryInfo {
@@ -1331,6 +1380,18 @@ pub struct ImpressionTelemetryInfo {
     pub hard_suppression_window_secs: u64,
     /// Exponential soft fatigue decay window duration in seconds (default: 21600s = 6h).
     pub fatigue_decay_window_secs: u64,
+    /// Number of viewers with an active `app.bsky.feed.sendInteractions` viewport-tracking lease.
+    #[serde(default)]
+    pub client_interaction_active_viewers: usize,
+    /// Total client interaction events received via `app.bsky.feed.sendInteractions`.
+    #[serde(default)]
+    pub client_interactions_received: u64,
+    /// Total viewport/engagement seen impressions recorded via `app.bsky.feed.sendInteractions`.
+    #[serde(default)]
+    pub client_seen_recorded: u64,
+    /// Total explicit `requestLess` suppressions recorded via `app.bsky.feed.sendInteractions`.
+    #[serde(default)]
+    pub client_request_less_recorded: u64,
 }
 
 /// Live in-memory RAM usage and footprint telemetry.
@@ -2151,6 +2212,10 @@ mod tests {
                 total_tracked_viewers: 25,
                 hard_suppression_window_secs: 1800,
                 fatigue_decay_window_secs: 21600,
+                client_interaction_active_viewers: 10,
+                client_interactions_received: 500,
+                client_seen_recorded: 420,
+                client_request_less_recorded: 5,
             },
             active_users: ActiveUsersTelemetryInfo {
                 in_flight_requests: 3,

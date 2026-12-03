@@ -58,6 +58,9 @@ pub struct ServiceJwtPayload {
     /// Unique JWT ID / nonce.
     #[serde(default)]
     pub jti: Option<CompactString>,
+    /// Optional `ATProto` Lexicon method NSID this service token is scoped to (e.g. `app.bsky.feed.sendInteractions`).
+    #[serde(default)]
+    pub lxm: Option<CompactString>,
 }
 
 impl ServiceJwtPayload {
@@ -586,6 +589,24 @@ pub fn validate_service_jwt(
     expected_audience: Option<&str>,
     now_secs: u64,
 ) -> Result<CompactString> {
+    validate_service_jwt_for_lxm(auth_header, expected_audience, None, now_secs)
+}
+
+/// Validates an incoming `ATProto` service auth JWT token, additionally verifying that any
+/// present `lxm` claim matches `expected_lxm`.
+///
+/// Checks:
+/// 1. Bearer prefix.
+/// 2. Payload expiration (`exp + JWT_CLOCK_SKEW_LEEWAY_SECS >= now_secs` per RFC 7519 §4.1.4).
+/// 3. Audience matching (`aud == expected_audience`).
+/// 4. Lexicon method scoping (`lxm == expected_lxm` when both are present).
+/// 5. Valid DID subject / issuer.
+pub fn validate_service_jwt_for_lxm(
+    auth_header: &str,
+    expected_audience: Option<&str>,
+    expected_lxm: Option<&str>,
+    now_secs: u64,
+) -> Result<CompactString> {
     let token = auth_header
         .strip_prefix("Bearer ")
         .or_else(|| auth_header.strip_prefix("bearer "))
@@ -620,6 +641,14 @@ pub fn validate_service_jwt(
                     "Audience mismatch: expected '{expected_aud}', got '{aud}'"
                 )));
             }
+        }
+    }
+
+    if let (Some(req_lxm), Some(actual_lxm)) = (expected_lxm, payload.lxm.as_deref()) {
+        if actual_lxm != req_lxm {
+            return Err(FeedError::Auth(format!(
+                "Lexicon method (lxm) mismatch: expected '{req_lxm}', got '{actual_lxm}'"
+            )));
         }
     }
 
@@ -1880,6 +1909,33 @@ pub fn format_rfc3339_timestamp(secs: u64) -> String {
     skybase::lexicon::format_unix_secs_iso8601(secs)
 }
 
+/// Builds the canonical `app.bsky.feed.generator` record JSON object, advertising
+/// `"acceptsInteractions": true` so Bluesky clients send live `app.bsky.feed.sendInteractions`
+/// viewport seen and feedback events.
+#[must_use]
+pub fn build_feed_generator_record(
+    service_did: &str,
+    display_name: &str,
+    description: &str,
+    created_at_iso: &str,
+    avatar_blob: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut record_obj = serde_json::json!({
+        "$type": "app.bsky.feed.generator",
+        "did": service_did,
+        "displayName": display_name,
+        "description": description,
+        "acceptsInteractions": true,
+        "createdAt": created_at_iso
+    });
+    if let Some(blob) = avatar_blob {
+        if let Some(obj) = record_obj.as_object_mut() {
+            obj.insert("avatar".to_string(), blob);
+        }
+    }
+    record_obj
+}
+
 /// Publishes or updates an `app.bsky.feed.generator` record in the authenticated user's repository via XRPC `com.atproto.repo.putRecord`.
 pub async fn publish_feed_generator_record(
     did: &str,
@@ -2009,19 +2065,13 @@ pub async fn publish_feed_generator_record(
             }
         }
 
-        let mut record_obj = serde_json::json!({
-            "$type": "app.bsky.feed.generator",
-            "did": service_did,
-            "displayName": display_name,
-            "description": description,
-            "createdAt": created_at_iso
-        });
-
-        if let Some(blob) = avatar_blob {
-            if let Some(obj) = record_obj.as_object_mut() {
-                obj.insert("avatar".to_string(), blob);
-            }
-        }
+        let record_obj = build_feed_generator_record(
+            service_did,
+            display_name,
+            description,
+            &created_at_iso,
+            avatar_blob,
+        );
 
         let put_url = format!("{validated_pds}/xrpc/com.atproto.repo.putRecord");
         let payload = serde_json::json!({
@@ -2191,19 +2241,13 @@ pub async fn publish_feed_generator_record(
         }
     }
 
-    let mut record_obj = serde_json::json!({
-        "$type": "app.bsky.feed.generator",
-        "did": service_did,
-        "displayName": display_name,
-        "description": description,
-        "createdAt": created_at_iso
-    });
-
-    if let Some(blob) = avatar_blob {
-        if let Some(obj) = record_obj.as_object_mut() {
-            obj.insert("avatar".to_string(), blob);
-        }
-    }
+    let record_obj = build_feed_generator_record(
+        service_did,
+        display_name,
+        description,
+        &created_at_iso,
+        avatar_blob,
+    );
 
     let endpoint = format!("{validated_pds}/xrpc/com.atproto.repo.putRecord");
     let payload = serde_json::json!({

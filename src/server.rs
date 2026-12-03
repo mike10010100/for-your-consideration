@@ -7,6 +7,7 @@
 //! - `GET /`: Interactive web dashboard single-page application.
 //! - `GET /dashboard`: Alias for the interactive web dashboard.
 //! - `GET /xrpc/app.bsky.feed.getFeedSkeleton`: Generates custom feed skeletons for Bluesky viewers.
+//! - `POST /xrpc/app.bsky.feed.sendInteractions`: Ingests live client viewport seen and feedback events.
 //! - `GET /.well-known/did.json`: Returns the AT Protocol feed generator DID document.
 //! - `GET /healthz`: Health check endpoint reporting graph and memory statistics.
 //! - `GET /api/telemetry`: Real-time graph, ingestion, snapshot, and impression telemetry.
@@ -45,7 +46,7 @@ use crate::auth::{
     authenticate_pds_session_with_secret, build_secure_http_client,
     exchange_oauth_code_with_secret, extract_session_did_from_headers_with_secret,
     generate_pkce_pair, normalize_user_handle, percent_encode_query_param,
-    publish_feed_generator_record, resolve_identity_pds, validate_service_jwt, DPoPKey,
+    publish_feed_generator_record, resolve_identity_pds, validate_service_jwt_for_lxm, DPoPKey,
     OAuthSessionState, OAuthStateStore, OAuthUserSessionStore, DEFAULT_OAUTH_STATE_TTL_SECS,
     DEFAULT_SESSION_SECRET,
 };
@@ -61,8 +62,9 @@ use crate::types::{
     OAuthCallbackRequest, OAuthClientMetadata, OAuthLoginQuery, OAuthLoginResponse,
     OAuthPreviewQuery, OAuthPreviewResponse, OAuthTypeaheadQuery, OAuthTypeaheadResponse,
     PreferencesPayloadDto, PreferencesResponseDto, RecommendationDials, SavePreferencesRequestBody,
-    SkeletonFeedPost, TasteTwinsQuery, TelemetryResponse, TopicWeights, UserDials,
-    DEFAULT_MIN_LIKES, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MAX_TOPIC_MULTIPLIER, TOPIC_MIN,
+    SendInteractionsRequest, SendInteractionsResponse, SkeletonFeedPost, TasteTwinsQuery,
+    TelemetryResponse, TopicWeights, UserDials, DEFAULT_MIN_LIKES, DEFAULT_PAGE_LIMIT,
+    MAX_PAGE_LIMIT, MAX_TOPIC_MULTIPLIER, TOPIC_MIN,
 };
 
 /// Embedded HTML content for the interactive web dashboard single-page application.
@@ -263,6 +265,11 @@ pub struct AppState {
     pub service_auth: crate::service_auth::ServiceAuthVerifier,
     /// How Service Auth JWTs are validated on the feed endpoint.
     pub service_auth_mode: ServiceAuthMode,
+    /// Cooperative read/write gate shared with Jetstream ingestion and memory compaction.
+    ///
+    /// Store writers acquire a brief read lock (never across `.await`); compaction acquires
+    /// the write lock so interner ID remapping never races concurrent writes.
+    pub compaction_gate: Arc<RwLock<()>>,
     /// Server initialization instant for uptime tracking.
     pub start_time: Instant,
 }
@@ -317,8 +324,16 @@ impl AppState {
             session_secret: *DEFAULT_SESSION_SECRET,
             service_auth: crate::service_auth::ServiceAuthVerifier::new(),
             service_auth_mode: ServiceAuthMode::default(),
+            compaction_gate: Arc::new(RwLock::new(())),
             start_time: Instant::now(),
         }
+    }
+
+    /// Sets the shared compaction read/write gate coordinating store mutations with compaction.
+    #[must_use]
+    pub fn with_compaction_gate(mut self, compaction_gate: Arc<RwLock<()>>) -> Self {
+        self.compaction_gate = compaction_gate;
+        self
     }
 
     /// Sets the Service Auth JWT validation mode for the feed endpoint.
@@ -479,6 +494,10 @@ pub fn create_xrpc_router(state: AppState) -> Router {
             get(handle_get_feed_skeleton),
         )
         .route(
+            "/xrpc/app.bsky.feed.sendInteractions",
+            post(handle_send_interactions),
+        )
+        .route(
             "/xrpc/app.bsky.feed.describeFeedGenerator",
             get(handle_describe_feed_generator),
         )
@@ -581,7 +600,12 @@ pub async fn handle_get_feed_skeleton(
             // the await (the verifier clones its cached key Arc before resolving).
             match state
                 .service_auth
-                .verify_service_jwt(auth_header, Some(state.service_did.as_str()), now_secs)
+                .verify_service_jwt_for_lxm(
+                    auth_header,
+                    Some(state.service_did.as_str()),
+                    Some("app.bsky.feed.getFeedSkeleton"),
+                    now_secs,
+                )
                 .await
             {
                 Ok(did) => Some(did.to_string()),
@@ -591,11 +615,14 @@ pub async fn handle_get_feed_skeleton(
                 }
             }
         }
-        (ServiceAuthMode::Legacy, Some(auth_header)) => {
-            validate_service_jwt(auth_header, Some(state.service_did.as_str()), now_secs)
-                .ok()
-                .map(|did| did.to_string())
-        }
+        (ServiceAuthMode::Legacy, Some(auth_header)) => validate_service_jwt_for_lxm(
+            auth_header,
+            Some(state.service_did.as_str()),
+            Some("app.bsky.feed.getFeedSkeleton"),
+            now_secs,
+        )
+        .ok()
+        .map(|did| did.to_string()),
         _ => None,
     };
 
@@ -724,14 +751,20 @@ pub async fn handle_get_feed_skeleton(
         .recommend(viewer_did.as_deref(), &dials, now_secs)
     {
         Ok(rec) => {
-            let is_poll_probe = dials.cursor.as_deref().is_none_or(|c| c.trim().is_empty())
-                && dials.limit < crate::recommender::MIN_IMPRESSION_RECORD_LIMIT;
+            let is_page1 = dials.cursor.as_deref().is_none_or(|c| c.trim().is_empty());
+            let is_poll_probe =
+                is_page1 && dials.limit < crate::recommender::MIN_IMPRESSION_RECORD_LIMIT;
             if !is_poll_probe {
                 if let Some(ref did) = viewer_did {
-                    let post_ids: Vec<u32> = rec.posts.iter().map(|p| p.post_id).collect();
-                    state
-                        .recommender
-                        .record_impressions_by_did(Some(did), &post_ids, now_secs);
+                    if let Some(_gate) = state.compaction_gate.try_read() {
+                        let post_ids: Vec<u32> = rec.posts.iter().map(|p| p.post_id).collect();
+                        let _ = state.recommender.record_served_impressions_by_did(
+                            Some(did),
+                            &post_ids,
+                            is_page1,
+                            now_secs,
+                        );
+                    }
                 }
             }
 
@@ -773,6 +806,100 @@ pub async fn handle_get_feed_skeleton(
                 .into_response()
         }
     }
+}
+
+/// Handler for `POST /xrpc/app.bsky.feed.sendInteractions`.
+///
+/// Requires a valid `ATProto` Service Auth Bearer JWT (`lxm = app.bsky.feed.sendInteractions` when
+/// present) and never degrades to anonymous execution. Records live client viewport seen events
+/// (`interactionSeen` and engagement events) plus explicit `requestLess` feedback.
+pub async fn handle_send_interactions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SendInteractionsRequest>,
+) -> impl IntoResponse {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            Json(ApiErrorResponse::new(
+                "AuthenticationRequired",
+                "Missing Authorization Bearer JWT for app.bsky.feed.sendInteractions",
+            )),
+        )
+            .into_response();
+    };
+
+    let auth_res = match state.service_auth_mode {
+        ServiceAuthMode::Enforce => {
+            state
+                .service_auth
+                .verify_service_jwt_for_lxm(
+                    auth_header,
+                    Some(state.service_did.as_str()),
+                    Some("app.bsky.feed.sendInteractions"),
+                    now_secs,
+                )
+                .await
+        }
+        ServiceAuthMode::Legacy => validate_service_jwt_for_lxm(
+            auth_header,
+            Some(state.service_did.as_str()),
+            Some("app.bsky.feed.sendInteractions"),
+            now_secs,
+        ),
+    };
+
+    let viewer_did = match auth_res {
+        Ok(did) => did,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Rejected app.bsky.feed.sendInteractions due to invalid Service Auth JWT"
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                Json(ApiErrorResponse::new(
+                    "AuthenticationRequired",
+                    err.to_string(),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let _in_flight_guard = state
+        .active_users_tracker
+        .track_request(Some(viewer_did.as_str()), now_secs);
+
+    if let Some(_gate) = state.compaction_gate.try_read() {
+        let summary = state.recommender.apply_client_interactions(
+            viewer_did.as_str(),
+            &body.interactions,
+            now_secs,
+        );
+        tracing::debug!(
+            viewer = %viewer_did,
+            received = summary.received,
+            seen_recorded = summary.seen_recorded,
+            request_less_recorded = summary.request_less_recorded,
+            unknown_items = summary.unknown_items,
+            "Processed app.bsky.feed.sendInteractions batch"
+        );
+    }
+
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        Json(SendInteractionsResponse::default()),
+    )
+        .into_response()
 }
 
 /// Handler for `POST /api/auth/login`.
@@ -1700,9 +1827,15 @@ pub async fn handle_post_preferences(
             .into_response();
     }
 
-    state
-        .preferences_store
-        .set_by_did(&state.recommender.interner, &viewer_did, dials);
+    loop {
+        if let Some(_gate) = state.compaction_gate.try_read() {
+            state
+                .preferences_store
+                .set_by_did(&state.recommender.interner, &viewer_did, dials);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 
     (
         StatusCode::OK,
@@ -1744,9 +1877,15 @@ pub async fn handle_delete_preferences(
             .into_response();
     };
 
-    state
-        .preferences_store
-        .delete_by_did(&state.recommender.interner, &viewer_did);
+    loop {
+        if let Some(_gate) = state.compaction_gate.try_read() {
+            state
+                .preferences_store
+                .delete_by_did(&state.recommender.interner, &viewer_did);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 
     (
         StatusCode::OK,
@@ -1890,6 +2029,22 @@ pub async fn handle_get_telemetry(State(state): State<AppState>) -> impl IntoRes
         total_tracked_viewers: state.recommender.impression_store.total_viewers(),
         hard_suppression_window_secs: crate::recommender::HARD_SUPPRESSION_WINDOW_SECS,
         fatigue_decay_window_secs: crate::recommender::FATIGUE_WINDOW_SECS,
+        client_interaction_active_viewers: state
+            .recommender
+            .impression_store
+            .active_client_interaction_viewers(now_secs),
+        client_interactions_received: state
+            .recommender
+            .impression_store
+            .client_interactions_received_count(),
+        client_seen_recorded: state
+            .recommender
+            .impression_store
+            .client_seen_recorded_count(),
+        client_request_less_recorded: state
+            .recommender
+            .impression_store
+            .client_request_less_recorded_count(),
     };
 
     let active_users_info = state.active_users_tracker.get_telemetry(now_secs);

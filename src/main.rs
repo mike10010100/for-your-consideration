@@ -129,6 +129,8 @@ async fn main() -> Result<()> {
     let preferences_store = Arc::new(UserPreferencesStore::new());
     let recommender = Arc::new(Recommender::new(Arc::clone(&interner), Arc::clone(&graph)));
     let snapshot_tracker = Arc::new(SnapshotStatusTracker::new(&snapshot_config));
+    // Cooperative read/write gate serializing memory compaction against Jetstream and HTTP mutations.
+    let compaction_gate = Arc::new(parking_lot::RwLock::new(()));
 
     let retention_days: u64 = std::env::var("RETENTION_DAYS")
         .ok()
@@ -197,7 +199,8 @@ async fn main() -> Result<()> {
     }
 
     let ingester =
-        JetstreamIngester::new(ingester_config, Arc::clone(&interner), Arc::clone(&graph));
+        JetstreamIngester::new(ingester_config, Arc::clone(&interner), Arc::clone(&graph))
+            .with_compaction_gate(Arc::clone(&compaction_gate));
     let ingestion_tracker = Arc::new(IngestionTracker::new(Arc::clone(ingester.stats())));
 
     // Resolve optional administrator identity (ADMIN_DID or ADMIN_HANDLE)
@@ -307,7 +310,8 @@ async fn main() -> Result<()> {
     .with_feed_rkey(CompactString::new(&feed_rkey))
     .with_admin_did(admin_did)
     .with_snapshot_tracker(Arc::clone(&snapshot_tracker))
-    .with_ingestion_tracker(Arc::clone(&ingestion_tracker));
+    .with_ingestion_tracker(Arc::clone(&ingestion_tracker))
+    .with_compaction_gate(Arc::clone(&compaction_gate));
 
     if let Some(uri) = feed_uri {
         info!(feed_uri = %uri, "describeFeedGenerator will advertise configured FEED_URI");
@@ -383,10 +387,12 @@ async fn main() -> Result<()> {
         let boot_snapshot_tracker = Arc::clone(&snapshot_tracker);
         let boot_hydration_completed = Arc::clone(&hydration_completed);
         let boot_baseline_strings = Arc::clone(&baseline_compacted_strings);
+        let boot_compaction_gate = Arc::clone(&compaction_gate);
         let boot_ingester = ingester.clone();
 
         tasks.spawn(async move {
-            // Step A: Hydrate snapshot from disk and prune expired edges in background
+            // Step A: Hydrate snapshot from disk, prune expired state, and compact synchronously
+            // (only if dead strings >= 15%) BEFORE starting Jetstream ingestion.
             let hydrate_interner = Arc::clone(&boot_interner);
             let hydrate_graph = Arc::clone(&boot_graph);
             let hydrate_preferences = Arc::clone(&boot_preferences);
@@ -394,6 +400,7 @@ async fn main() -> Result<()> {
             let hydrate_path = boot_snapshot_path.clone();
             let hydrate_tracker = Arc::clone(&boot_snapshot_tracker);
             let hydrate_slot = Arc::clone(&boot_save_slot);
+            let hydrate_gate = Arc::clone(&boot_compaction_gate);
 
             let hydrate_res = tokio::task::spawn_blocking(move || {
                 let _guard = hydrate_slot.blocking_lock();
@@ -457,6 +464,7 @@ async fn main() -> Result<()> {
                         now_epoch_secs.saturating_sub(retention_days.saturating_mul(86400));
                     let prune_start = std::time::Instant::now();
                     hydrate_graph.prune_older_than(prune_cutoff);
+                    hydrate_impressions.prune_expired(now_epoch_secs);
                     let prune_stats = hydrate_graph.stats();
                     let prune_duration_ms = prune_start.elapsed().as_secs_f64() * 1000.0;
                     info!(
@@ -467,6 +475,33 @@ async fn main() -> Result<()> {
                         duration_ms = prune_duration_ms,
                         "Startup graph retention prune completed successfully before Jetstream ingestion"
                     );
+
+                    // Run startup compaction synchronously BEFORE Jetstream starts so interner
+                    // ID remapping can never race live firehose writes, and skip when actual dead
+                    // strings across graph + metadata + preferences + impressions are < 15%.
+                    let _compact_gate = hydrate_gate.write();
+                    if let Some(compact_stats) =
+                        compact_memory_stores_if_needed_with_impressions(
+                            &hydrate_interner,
+                            &hydrate_graph,
+                            &hydrate_preferences,
+                            &hydrate_impressions,
+                            15,
+                            100_000,
+                        )
+                    {
+                        info!(
+                            strings_before = compact_stats.strings_before,
+                            strings_after = compact_stats.strings_after,
+                            duration_ms = compact_stats.duration_ms,
+                            "Synchronous startup memory store compaction completed before Jetstream ingestion"
+                        );
+                    } else {
+                        info!(
+                            strings = hydrate_interner.len(),
+                            "Skipped startup memory store compaction (dead strings below 15% threshold)"
+                        );
+                    }
                 }
 
                 (restored_cursor, now_epoch_secs)
@@ -488,43 +523,7 @@ async fn main() -> Result<()> {
                 return;
             }
 
-            // Step B: Spawn conditional background memory compaction ONLY if dead strings exceed
-            // hysteresis threshold, without blocking Jetstream firehose catch-up.
-            let active_nodes = boot_graph.total_nodes();
-            let current_strings = boot_interner.len();
-            if restored_cursor.is_some()
-                && current_strings > active_nodes.saturating_mul(2).max(100_000)
-            {
-                let compact_interner = Arc::clone(&boot_interner);
-                let compact_graph = Arc::clone(&boot_graph);
-                let compact_preferences = Arc::clone(&boot_preferences);
-                let compact_impressions = Arc::clone(&boot_impressions);
-                let compact_slot = Arc::clone(&boot_save_slot);
-                let compact_baseline = Arc::clone(&boot_baseline_strings);
-                tokio::spawn(async move {
-                    let compact_res = tokio::task::spawn_blocking(move || {
-                        let _guard = compact_slot.blocking_lock();
-                        for_your_consideration::snapshot::compact_memory_stores_with_impressions(
-                            &compact_interner,
-                            &compact_graph,
-                            &compact_preferences,
-                            &compact_impressions,
-                        )
-                    })
-                    .await;
-                    if let Ok(compact_stats) = compact_res {
-                        compact_baseline.store(compact_stats.strings_after, Ordering::Release);
-                        info!(
-                            strings_before = compact_stats.strings_before,
-                            strings_after = compact_stats.strings_after,
-                            duration_ms = compact_stats.duration_ms,
-                            "Asynchronous startup memory store compaction completed"
-                        );
-                    }
-                });
-            }
-
-            // Step C: Start Jetstream Ingestion immediately
+            // Step B: Start Jetstream Ingestion after hydration and any startup compaction complete
             if enable_ingestion {
                 let backfill_start_us = now_epoch_secs
                     .saturating_sub(backfill_hours.saturating_mul(3600))
@@ -597,6 +596,7 @@ async fn main() -> Result<()> {
     let prune_save_slot = Arc::clone(&snapshot_save_slot);
     let prune_hydration_done = Arc::clone(&hydration_completed);
     let prune_baseline_strings = Arc::clone(&baseline_compacted_strings);
+    let prune_compaction_gate = Arc::clone(&compaction_gate);
     let prune_interval_secs = std::env::var("PRUNE_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -634,6 +634,7 @@ async fn main() -> Result<()> {
                     let p_sessions = Arc::clone(&prune_user_oauth_sessions);
                     let p_active = Arc::clone(&prune_active_users);
                     let p_slot = Arc::clone(&prune_save_slot);
+                    let p_gate = Arc::clone(&prune_compaction_gate);
                     let baseline_strings = prune_baseline_strings.load(Ordering::Acquire);
 
                     let prune_res = tokio::task::spawn_blocking(move || {
@@ -655,28 +656,32 @@ async fn main() -> Result<()> {
                             "Periodic memory pruning pass completed"
                         );
 
-                        let active_nodes = p_graph.total_nodes();
                         let current_strings = p_interner.len();
                         let growth_threshold = baseline_strings
-                            .saturating_add(baseline_strings / 2)
+                            .saturating_add(baseline_strings / 4)
                             .max(100_000);
-                        if current_strings > active_nodes.saturating_mul(2).max(100_000)
-                            && current_strings > growth_threshold
-                        {
-                            let compact_stats =
-                                for_your_consideration::snapshot::compact_memory_stores_with_impressions(
-                                    &p_interner,
-                                    &p_graph,
-                                    &p_preferences,
-                                    &p_impressions,
-                                );
-                            info!(
-                                strings_before = compact_stats.strings_before,
-                                strings_after = compact_stats.strings_after,
-                                duration_ms = compact_stats.duration_ms,
-                                "Periodic memory compaction completed"
-                            );
-                            Some(compact_stats.strings_after)
+                        if current_strings > growth_threshold {
+                            let _compact_gate = p_gate.write();
+                            compact_memory_stores_if_needed_with_impressions(
+                                &p_interner,
+                                &p_graph,
+                                &p_preferences,
+                                &p_impressions,
+                                20,
+                                100_000,
+                            )
+                            .map_or_else(
+                                || Some(p_interner.len()),
+                                |compact_stats| {
+                                    info!(
+                                        strings_before = compact_stats.strings_before,
+                                        strings_after = compact_stats.strings_after,
+                                        duration_ms = compact_stats.duration_ms,
+                                        "Periodic memory compaction completed"
+                                    );
+                                    Some(compact_stats.strings_after)
+                                },
+                            )
                         } else {
                             None
                         }

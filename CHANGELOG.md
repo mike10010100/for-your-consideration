@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-02
+
+### Added
+
+- **Live Viewport Seen Tracking via `POST /xrpc/app.bsky.feed.sendInteractions` (`src/server.rs`, `src/recommender.rs`, `src/auth.rs`, `src/service_auth.rs`, `src/types.rs`, `scripts/publish_feed.sh`, `lexicons/app/bsky/feed/sendInteractions.json`)**:
+  - Implemented the official AT Protocol `app.bsky.feed.sendInteractions` XRPC procedure with strict Service Auth JWT validation (`401 Unauthorized` on missing/invalid/wrong-`lxm` tokens, never degrading to anonymous execution) and optional `lxm` scoping (`verify_service_jwt_for_lxm` / `validate_service_jwt_for_lxm`).
+  - Added per-viewer 24-hour viewport-tracking leases (`CLIENT_INTERACTION_LEASE_SECS = 86_400`, activated on `app.bsky.feed.defs#interactionSeen`), 15-second seen deduplication (`CLIENT_SEEN_DEDUP_WINDOW_SECS = 15`), engagement seen recording (`interactionLike`, `interactionRepost`, `interactionReply`, `interactionQuote`, `interactionShare`, `clickthroughItem`), immediate strong suppression (`REQUEST_LESS_IMPRESSION_COUNT = 8`) for `app.bsky.feed.defs#requestLess`, batch capping (`MAX_SEND_INTERACTIONS_BATCH = 200`), and lookup-only post resolution so untrusted URIs are never interned.
+  - Updated `build_feed_generator_record` / `publish_feed_generator_record` and `scripts/publish_feed.sh` to advertise `"acceptsInteractions": true` on `app.bsky.feed.generator` records, synced official `lexicons/app/bsky/feed/sendInteractions.json`, and exposed `client_interaction_active_viewers`, `client_interactions_received`, `client_seen_recorded`, and `client_request_less_recorded` in `/api/telemetry`.
+- **Hybrid `getFeedSkeleton` Fallback Home-Click Protection (`src/recommender.rs`, `src/server.rs`)**:
+  - When a viewer has an active `sendInteractions` lease, `getFeedSkeleton` skips eager impression recording while keeping the Page-1 pagination session active so scrolling to Page 2 remains disjoint and stable.
+  - For clients without an active `sendInteractions` lease (or prior to first flush), Page 1 caps eager impression recording to the top `FALLBACK_PAGE1_IMPRESSION_CAP` (`12`) above-the-fold posts and debounces repeat Page-1 refreshes within `FALLBACK_PAGE1_COOLDOWN_SECS` (`60s`), while Page 2+ continues recording full served pages.
+
+### Fixed
+
+- **Unseen-Ceiling Quality Floor Under Exhausted Consensus Pools (`src/recommender.rs`)**:
+  - Anchored `compute_unseen_ceiling_scale` against both `max_unseen * 0.15`, recovering fatigued candidates (`mult >= 0.30`, `max_recovering_fatigued * 0.15`), and near-zero tail noise (`max_fatigued * 0.02`) so exhausting strong unseen consensus posts no longer drags the floor down and lets weak `k == 1` tail posts crush recovering consensus posts, while preserving fresh viral-post unpinning.
+- **Round-Robin Interleaving for Deferred Solo Curator Picks (`src/recommender.rs`)**:
+  - Replaced flat FIFO deferral in `apply_author_and_curator_diversity` with per-twin `VecDeque` round-robin interleaving so a single prolific reposter cannot clump consecutive solo (`k == 1`) posts in the tail while still enforcing the max-2-per-author cap.
+- **Compaction Concurrency Race & Dead-String Threshold (`src/snapshot.rs`, `src/ingest.rs`, `src/server.rs`, `src/main.rs`)**:
+  - Added `compact_memory_stores_if_needed_with_impressions` to skip O(data) store rebuilds unless actual dead strings across graph, post metadata, preferences, and impressions exceed both percentage and count thresholds (`15%` / `100k` at startup, `20%` / `100k` periodically).
+  - Moved startup compaction synchronously before Jetstream ingestion starts and introduced a shared non-blocking `compaction_gate` across Jetstream ingestion (`run_consumer_worker`), HTTP mutation handlers, and periodic compaction so interner ID remapping never races concurrent writes or stalls Tokio worker threads.
+
+---
+
 ## [0.7.11] - 2026-12-01
 
 ### Fixed

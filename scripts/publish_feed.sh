@@ -89,6 +89,7 @@ RECORD_PAYLOAD=$(cat <<EOF
   "did": "$SERVICE_DID",
   "displayName": "$FEED_DISPLAY_NAME",
   "description": "$FEED_DESCRIPTION",
+  "acceptsInteractions": true,
   "avatar": $AVATAR_BLOB_JSON,
   "createdAt": "$CREATED_AT"
 }
@@ -101,6 +102,7 @@ RECORD_PAYLOAD=$(cat <<EOF
   "did": "$SERVICE_DID",
   "displayName": "$FEED_DISPLAY_NAME",
   "description": "$FEED_DESCRIPTION",
+  "acceptsInteractions": true,
   "createdAt": "$CREATED_AT"
 }
 EOF

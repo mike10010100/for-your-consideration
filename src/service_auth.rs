@@ -255,6 +255,26 @@ impl ServiceAuthVerifier {
         expected_audience: Option<&str>,
         now_secs: u64,
     ) -> Result<CompactString> {
+        self.verify_service_jwt_for_lxm(auth_header, expected_audience, None, now_secs)
+            .await
+    }
+
+    /// Fully verifies a Service Auth JWT with optional `lxm` Lexicon method scoping and returns
+    /// the authenticated issuer DID.
+    ///
+    /// Identical to [`ServiceAuthVerifier::verify_service_jwt`], plus enforces that when both
+    /// `expected_lxm` and the signed `lxm` claim are present, they match exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FeedError::Auth`] with a diagnostic reason on any failure.
+    pub async fn verify_service_jwt_for_lxm(
+        &self,
+        auth_header: &str,
+        expected_audience: Option<&str>,
+        expected_lxm: Option<&str>,
+        now_secs: u64,
+    ) -> Result<CompactString> {
         let token = auth_header
             .strip_prefix("Bearer ")
             .or_else(|| auth_header.strip_prefix("bearer "))
@@ -371,6 +391,14 @@ impl ServiceAuthVerifier {
             if aud != expected_aud && aud != "did:web:for-your-consideration" {
                 return Err(FeedError::Auth(format!(
                     "Audience mismatch: expected '{expected_aud}', got '{aud}'"
+                )));
+            }
+        }
+
+        if let (Some(req_lxm), Some(actual_lxm)) = (expected_lxm, payload.lxm.as_deref()) {
+            if actual_lxm != req_lxm {
+                return Err(FeedError::Auth(format!(
+                    "Lexicon method (lxm) mismatch: expected '{req_lxm}', got '{actual_lxm}'"
                 )));
             }
         }

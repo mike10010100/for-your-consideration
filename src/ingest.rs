@@ -1507,6 +1507,7 @@ pub struct JetstreamIngester {
     interner: Arc<StringInterner>,
     graph: Arc<GraphStore>,
     stats: Arc<IngestionStats>,
+    compaction_gate: Arc<parking_lot::RwLock<()>>,
 }
 
 /// Alias for [`JetstreamIngester`].
@@ -1582,7 +1583,17 @@ impl JetstreamIngester {
             interner,
             graph,
             stats,
+            compaction_gate: Arc::new(parking_lot::RwLock::new(())),
         }
+    }
+
+    /// Returns a cloned [`JetstreamIngester`] wired to a shared compaction read/write gate so
+    /// periodic memory compaction never races concurrent graph mutations.
+    #[must_use]
+    pub fn with_compaction_gate(&self, compaction_gate: Arc<parking_lot::RwLock<()>>) -> Self {
+        let mut cloned = self.clone();
+        cloned.compaction_gate = compaction_gate;
+        cloned
     }
 
     /// Returns a cloned [`JetstreamIngester`] configured with an updated initial cursor,
@@ -1740,10 +1751,11 @@ impl JetstreamIngester {
         let interner = Arc::clone(&self.interner);
         let graph = Arc::clone(&self.graph);
         let stats = Arc::clone(&self.stats);
+        let compaction_gate = Arc::clone(&self.compaction_gate);
         let worker_token = cancel_token.child_token();
 
         join_set.spawn(async move {
-            run_consumer_worker(rx, interner, graph, stats, worker_token).await;
+            run_consumer_worker(rx, interner, graph, stats, compaction_gate, worker_token).await;
             Ok(())
         });
 
@@ -1814,6 +1826,7 @@ impl JetstreamIngester {
             Arc::clone(&self.interner),
             Arc::clone(&self.graph),
             Arc::clone(&self.stats),
+            Arc::clone(&self.compaction_gate),
             cancel,
         )
         .await;
@@ -1822,7 +1835,10 @@ impl JetstreamIngester {
 
     /// Dispatches a single [`JetstreamEvent`] to [`StringInterner`] and [`GraphStore`].
     pub fn process_event(&self, event: &JetstreamEvent) {
-        apply_event_to_graph(event, &self.interner, &self.graph);
+        {
+            let _gate = self.compaction_gate.read();
+            apply_event_to_graph(event, &self.interner, &self.graph);
+        }
         self.stats.events_processed.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1834,6 +1850,7 @@ async fn run_consumer_worker(
     interner: Arc<StringInterner>,
     graph: Arc<GraphStore>,
     stats: Arc<IngestionStats>,
+    compaction_gate: Arc<parking_lot::RwLock<()>>,
     _cancel: CancellationToken,
 ) {
     debug!("Ingestion consumer worker task started.");
@@ -1841,8 +1858,16 @@ async fn run_consumer_worker(
     let mut batch = Vec::with_capacity(512);
     while rx.recv_many(&mut batch, 512).await > 0 {
         let count = batch.len() as u64;
-        for event in batch.drain(..) {
-            apply_event_to_graph(&event, &interner, &graph);
+        loop {
+            if let Some(_gate) = compaction_gate.try_read() {
+                for event in batch.drain(..) {
+                    apply_event_to_graph(&event, &interner, &graph);
+                }
+                break;
+            }
+            // Compaction is actively remapping interner IDs on a blocking thread;
+            // yield cleanly to the async runtime instead of stalling a Tokio worker thread.
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         stats.events_processed.fetch_add(count, Ordering::Relaxed);
     }

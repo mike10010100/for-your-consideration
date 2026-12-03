@@ -21,6 +21,7 @@
 //! - Deterministic, resilient cursor pagination and optional structured explainability traces.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
@@ -35,10 +36,11 @@ use crate::graph::{
 };
 use crate::interner::StringInterner;
 use crate::types::{
-    CompactEdge, FeedPreviewItem, FeedPreviewResponse, FeedRecommendation, GraphProofChain,
-    PostMeta, ProofChainStep, RecommendationDials, RecommendationSource, ScoreBreakdown,
-    ScoredPost, SharedPostInfo, SignalType, TasteTwinItem, TasteTwinsResponse, TopicCategory,
-    BLUESKY_EPOCH_SECS, DEFAULT_PAGE_LIMIT, NUM_TOPIC_CATEGORIES, TOPIC_CATEGORIES,
+    ClientInteractionSummary, CompactEdge, FeedInteractionItem, FeedPreviewItem,
+    FeedPreviewResponse, FeedRecommendation, GraphProofChain, PostMeta, ProofChainStep,
+    RecommendationDials, RecommendationSource, ScoreBreakdown, ScoredPost, SharedPostInfo,
+    SignalType, TasteTwinItem, TasteTwinsResponse, TopicCategory, BLUESKY_EPOCH_SECS,
+    DEFAULT_PAGE_LIMIT, NUM_TOPIC_CATEGORIES, TOPIC_CATEGORIES,
 };
 
 /// Number of parallel lock shards for impression memory.
@@ -137,9 +139,20 @@ pub const MAX_CO_INTERACTORS: usize = 100;
 /// additional posts from that twin behind other curators.
 pub const MAX_SINGLE_CURATOR_POSTS_PER_TWIN: usize = 2;
 
-/// Minimum fraction of the strongest unseen candidate score required for an unseen post to anchor
-/// the unseen-first ceiling against fatigued posts.
+/// Minimum fraction of the strongest unseen or recovering-fatigued candidate score required for
+/// an unseen post to anchor the unseen-first ceiling against fatigued posts.
 pub const UNSEEN_CEILING_QUALITY_FLOOR_RATIO: f32 = 0.15;
+
+/// Minimum fatigue multiplier (~25 minutes of recovery) at which a fatigued post begins anchoring
+/// the unseen-ceiling quality floor against low-score tail exhaustion.
+pub const UNSEEN_CEILING_RECOVERING_MULT_THRESHOLD: f32 = 0.30;
+
+/// Minimum fraction of `max_fatigued` required for an unseen candidate to trigger the unseen-first
+/// ceiling against freshly-seen posts.
+///
+/// Prevents near-zero tail noise from crushing strong fatigued posts while still allowing normal
+/// strong-twin unseen posts to unpin freshly-seen viral posts.
+pub const UNSEEN_CEILING_FRESH_FATIGUED_FLOOR_RATIO: f32 = 0.02;
 
 /// Grace period (`48h`) during which post age applies no staleness dampening (`1.0x`).
 pub const POST_AGE_GRACE_SECS: u64 = 48 * 3600;
@@ -154,6 +167,32 @@ pub const POST_AGE_MIN_FACTOR: f32 = 0.02;
 /// Minimum requested feed limit required to record impressions and cache pagination sessions so
 /// client poll probes (`limit=1..2`) do not burn top unseen posts or overwrite active pages.
 pub const MIN_IMPRESSION_RECORD_LIMIT: usize = 3;
+
+/// Lease window (`24h`) during which a viewer whose client sends `app.bsky.feed.sendInteractions`
+/// relies on real viewport `interactionSeen` events instead of eager `getFeedSkeleton` recording.
+pub const CLIENT_INTERACTION_LEASE_SECS: u64 = 24 * 3600;
+
+/// Deduplication window (`15s`) for duplicate `interactionSeen` events on the same `(viewer, post)`
+/// so repeated client batch flushes do not artificially compound fatigue count.
+pub const CLIENT_SEEN_DEDUP_WINDOW_SECS: u64 = 15;
+
+/// Maximum number of top Page-1 posts eagerly recorded for clients that do not send
+/// `app.bsky.feed.sendInteractions` (protects below-the-fold unseen posts from Home-click burn).
+pub const FALLBACK_PAGE1_IMPRESSION_CAP: usize = 12;
+
+/// Cooldown window (`60s`) between fallback eager Page-1 impression recordings for clients that
+/// do not send `app.bsky.feed.sendInteractions` (debounces rapid repeated Home clicks).
+pub const FALLBACK_PAGE1_COOLDOWN_SECS: u64 = 60;
+
+/// Maximum number of interaction items processed per `app.bsky.feed.sendInteractions` request.
+pub const MAX_SEND_INTERACTIONS_BATCH: usize = 200;
+
+/// Compounded impression count applied on explicit `app.bsky.feed.defs#requestLess` feedback
+/// (`0.15^8 ≈ 2.56e-7` immediate damping).
+pub const REQUEST_LESS_IMPRESSION_COUNT: u32 = 8;
+
+/// Maximum client interaction lease / fallback cooldown entries retained per shard.
+pub const MAX_CLIENT_LEASES_PER_SHARD: usize = 4_096;
 
 /// Returns the last `n` elements of `slice`, or the whole slice when it is shorter than `n`.
 #[inline]
@@ -248,20 +287,34 @@ pub fn calculate_post_age_staleness(created_at_secs: u64, now_secs: u64) -> f32 
 }
 
 /// Computes the ceiling scale factor that keeps fatigued candidates cleanly below qualified unseen
-/// candidates (`>= UNSEEN_CEILING_QUALITY_FLOOR_RATIO * max_unseen_score`), preventing weak
-/// low-score unseen tail posts from crushing strong fatigued posts below them.
-fn compute_unseen_ceiling_scale<T>(items: &[T], inspect: impl Fn(usize, &T) -> (f32, bool)) -> f32 {
+/// candidates.
+///
+/// The quality floor is anchored to:
+/// `max(max_unseen * 0.15, max_recovering_fatigued * 0.15, max_fatigued * 0.02)`.
+///
+/// This guarantees all three properties simultaneously:
+/// - Normal unseen posts from strong twins unpin a freshly-seen mega-viral post (`mult = 0.15`).
+/// - Low-score unseen tail posts cannot crush recovering fatigued consensus posts (`mult >= 0.30`)
+///   even after all strong unseen consensus posts have been exhausted.
+/// - Near-zero tail noise (`< 2%` of `max_fatigued`) never crushes strong freshly-fatigued posts.
+fn compute_unseen_ceiling_scale<T>(items: &[T], inspect: impl Fn(usize, &T) -> (f32, f32)) -> f32 {
     let mut max_unseen: f32 = 0.0;
     let mut max_fatigued: f32 = 0.0;
+    let mut max_recovering_fatigued: f32 = 0.0;
 
     for (idx, item) in items.iter().enumerate() {
-        let (score, is_unseen) = inspect(idx, item);
-        if is_unseen {
+        let (score, mult) = inspect(idx, item);
+        if mult >= 1.0 {
             if score > max_unseen {
                 max_unseen = score;
             }
-        } else if score > max_fatigued {
-            max_fatigued = score;
+        } else {
+            if score > max_fatigued {
+                max_fatigued = score;
+            }
+            if mult >= UNSEEN_CEILING_RECOVERING_MULT_THRESHOLD && score > max_recovering_fatigued {
+                max_recovering_fatigued = score;
+            }
         }
     }
 
@@ -269,11 +322,13 @@ fn compute_unseen_ceiling_scale<T>(items: &[T], inspect: impl Fn(usize, &T) -> (
         return 1.0;
     }
 
-    let quality_floor = max_unseen * UNSEEN_CEILING_QUALITY_FLOOR_RATIO;
+    let quality_floor = (max_unseen * UNSEEN_CEILING_QUALITY_FLOOR_RATIO)
+        .max(max_recovering_fatigued * UNSEEN_CEILING_QUALITY_FLOOR_RATIO)
+        .max(max_fatigued * UNSEEN_CEILING_FRESH_FATIGUED_FLOOR_RATIO);
     let mut min_qualified_unseen: Option<f32> = None;
     for (idx, item) in items.iter().enumerate() {
-        let (score, is_unseen) = inspect(idx, item);
-        if is_unseen && score > 0.0 && score >= quality_floor {
+        let (score, mult) = inspect(idx, item);
+        if mult >= 1.0 && score > 0.0 && score >= quality_floor {
             min_qualified_unseen = Some(min_qualified_unseen.map_or(score, |m| m.min(score)));
         }
     }
@@ -285,7 +340,8 @@ fn compute_unseen_ceiling_scale<T>(items: &[T], inspect: impl Fn(usize, &T) -> (
 }
 
 /// Enforces max 2 posts per author while deferring 3rd+ single-curator (`k == 1`) picks from the
-/// same taste twin behind other curators' candidates and backfilling them afterwards.
+/// same taste twin behind other curators' candidates and backfilling them round-robin across
+/// deferred twins so no prolific reposter can clump consecutive posts in the tail.
 fn apply_author_and_curator_diversity<T>(
     candidates: Vec<T>,
     author_of: impl Fn(&T) -> u32,
@@ -294,7 +350,8 @@ fn apply_author_and_curator_diversity<T>(
     let mut author_counts: AHashMap<u32, usize> = AHashMap::new();
     let mut single_curator_counts: AHashMap<u32, usize> = AHashMap::new();
     let mut diverse = Vec::with_capacity(candidates.len());
-    let mut deferred = Vec::new();
+    let mut deferred_queues: Vec<VecDeque<T>> = Vec::new();
+    let mut deferred_twin_idx: AHashMap<u32, usize> = AHashMap::new();
 
     for cand in candidates {
         let author_id = author_of(&cand);
@@ -304,7 +361,12 @@ fn apply_author_and_curator_diversity<T>(
         if let Some(twin_id) = single_curator_twin_of(&cand) {
             let curator_count = single_curator_counts.get(&twin_id).copied().unwrap_or(0);
             if curator_count >= MAX_SINGLE_CURATOR_POSTS_PER_TWIN {
-                deferred.push(cand);
+                let q_idx = *deferred_twin_idx.entry(twin_id).or_insert_with(|| {
+                    let idx = deferred_queues.len();
+                    deferred_queues.push(VecDeque::new());
+                    idx
+                });
+                deferred_queues[q_idx].push_back(cand);
                 continue;
             }
             single_curator_counts.insert(twin_id, curator_count + 1);
@@ -313,12 +375,19 @@ fn apply_author_and_curator_diversity<T>(
         diverse.push(cand);
     }
 
-    for cand in deferred {
-        let author_id = author_of(&cand);
-        let count = author_counts.entry(author_id).or_insert(0);
-        if *count < 2 {
-            *count += 1;
-            diverse.push(cand);
+    let mut active_queues: VecDeque<VecDeque<T>> = deferred_queues.into_iter().collect();
+    while let Some(mut queue) = active_queues.pop_front() {
+        while let Some(cand) = queue.pop_front() {
+            let author_id = author_of(&cand);
+            let count = author_counts.entry(author_id).or_insert(0);
+            if *count < 2 {
+                *count += 1;
+                diverse.push(cand);
+                break;
+            }
+        }
+        if !queue.is_empty() {
+            active_queues.push_back(queue);
         }
     }
 
@@ -394,6 +463,51 @@ impl ViewerImpressionHistory {
         });
 
         // Bounded capacity eviction
+        while self.queue.len() > self.max_capacity {
+            if let Some(oldest) = self.queue.pop_front() {
+                if let Some(&latest_ts) = self.timestamps.get(&oldest.post_id) {
+                    if latest_ts <= oldest.served_at_secs {
+                        self.timestamps.remove(&oldest.post_id);
+                        self.post_ids.remove(oldest.post_id);
+                        self.counts.remove(&oldest.post_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records a viewport impression unless an impression for the exact same `post_id` was already
+    /// recorded within `dedup_window_secs` (returns `true` if recorded, `false` if deduplicated).
+    pub fn record_impression_with_dedup(
+        &mut self,
+        post_id: u32,
+        timestamp_secs: u64,
+        dedup_window_secs: u64,
+    ) -> bool {
+        if dedup_window_secs > 0 {
+            if let Some(&prev_ts) = self.timestamps.get(&post_id) {
+                if timestamp_secs >= prev_ts
+                    && timestamp_secs.saturating_sub(prev_ts) < dedup_window_secs
+                {
+                    return false;
+                }
+            }
+        }
+        self.record_impression(post_id, timestamp_secs);
+        true
+    }
+
+    /// Applies maximum fatigue suppression (`REQUEST_LESS_IMPRESSION_COUNT`) for explicit
+    /// `app.bsky.feed.defs#requestLess` viewer feedback.
+    pub fn record_request_less(&mut self, post_id: u32, timestamp_secs: u64) {
+        self.post_ids.insert(post_id);
+        self.timestamps.insert(post_id, timestamp_secs);
+        self.counts.insert(post_id, REQUEST_LESS_IMPRESSION_COUNT);
+        self.queue.push_back(ImpressionEntry {
+            post_id,
+            served_at_secs: timestamp_secs,
+        });
+
         while self.queue.len() > self.max_capacity {
             if let Some(oldest) = self.queue.pop_front() {
                 if let Some(&latest_ts) = self.timestamps.get(&oldest.post_id) {
@@ -537,6 +651,12 @@ struct CachedFeedSession {
 struct ImpressionShard {
     viewers: AHashMap<u32, ViewerImpressionHistory>,
     pagination_sessions: AHashMap<u32, CachedFeedSession>,
+    /// Tracks the latest unix timestamp when a viewer's client reported real interactions via
+    /// `app.bsky.feed.sendInteractions` (activating viewport-driven impression mode).
+    client_interaction_leases: AHashMap<u32, u64>,
+    /// Tracks the latest unix timestamp when fallback Page-1 eager impressions were recorded
+    /// for a viewer whose client has not sent `sendInteractions` (debounces rapid Home clicks).
+    fallback_page1_last_recorded: AHashMap<u32, u64>,
 }
 
 /// Snapshot serialization tuple format for [`ImpressionStore::restore_from_snapshot`].
@@ -547,6 +667,9 @@ pub type ImpressionSnapshotRecords = Vec<(u32, Vec<(u32, u64, u32)>)>;
 pub struct ImpressionStore {
     shards: [RwLock<ImpressionShard>; IMPRESSION_SHARDS],
     max_impressions_per_user: usize,
+    client_interactions_received: AtomicU64,
+    client_seen_recorded: AtomicU64,
+    client_request_less_recorded: AtomicU64,
 }
 
 impl Default for ImpressionStore {
@@ -562,7 +685,20 @@ impl ImpressionStore {
         Self {
             shards: std::array::from_fn(|_| RwLock::new(ImpressionShard::default())),
             max_impressions_per_user,
+            client_interactions_received: AtomicU64::new(0),
+            client_seen_recorded: AtomicU64::new(0),
+            client_request_less_recorded: AtomicU64::new(0),
         }
+    }
+
+    /// Inserts or updates a bounded per-shard timestamp table, evicting the oldest entry if full.
+    fn upsert_bounded_timestamp(map: &mut AHashMap<u32, u64>, key: u32, ts: u64, cap: usize) {
+        if !map.contains_key(&key) && map.len() >= cap {
+            if let Some(victim) = map.iter().min_by_key(|&(_, &v)| v).map(|(&k, _)| k) {
+                map.remove(&victim);
+            }
+        }
+        map.insert(key, ts);
     }
 
     /// Shard index calculation based on viewer ID.
@@ -590,6 +726,224 @@ impl ImpressionStore {
         if let Some(session) = guard.pagination_sessions.get_mut(&viewer_id) {
             session.has_page_impressions = true;
         }
+    }
+
+    /// Marks the viewer's cached Page-1 pagination session as served so subsequent cursor pages
+    /// slice stably even when viewport-driven `sendInteractions` defers eager impression recording.
+    pub fn mark_pagination_session_served(&self, viewer_id: u32) {
+        let shard_idx = Self::shard_index(viewer_id);
+        let mut guard = self.shards[shard_idx].write();
+        if let Some(session) = guard.pagination_sessions.get_mut(&viewer_id) {
+            session.has_page_impressions = true;
+        }
+    }
+
+    /// Refreshes the viewer's active client-interaction lease timestamp (`sendInteractions` heartbeat).
+    pub fn record_client_interaction_heartbeat(&self, viewer_id: u32, now_secs: u64) {
+        let shard_idx = Self::shard_index(viewer_id);
+        let mut guard = self.shards[shard_idx].write();
+        Self::upsert_bounded_timestamp(
+            &mut guard.client_interaction_leases,
+            viewer_id,
+            now_secs,
+            MAX_CLIENT_LEASES_PER_SHARD,
+        );
+    }
+
+    /// Returns `true` if the viewer's client has reported interactions via
+    /// `app.bsky.feed.sendInteractions` within [`CLIENT_INTERACTION_LEASE_SECS`].
+    #[must_use]
+    pub fn has_active_client_interactions(&self, viewer_id: u32, now_secs: u64) -> bool {
+        let shard_idx = Self::shard_index(viewer_id);
+        let guard = self.shards[shard_idx].read();
+        guard
+            .client_interaction_leases
+            .get(&viewer_id)
+            .is_some_and(|&last_ts| {
+                now_secs.saturating_sub(last_ts) <= CLIENT_INTERACTION_LEASE_SECS
+            })
+    }
+
+    /// Records client-reported viewport/engagement seen impressions with short-window deduplication.
+    ///
+    /// Call [`ImpressionStore::record_client_interaction_heartbeat`] separately when an
+    /// `app.bsky.feed.defs#interactionSeen` event confirms the client actively reports viewport views.
+    ///
+    /// Returns the number of newly recorded (non-deduplicated) impressions.
+    pub fn record_client_seen(&self, viewer_id: u32, post_ids: &[u32], now_secs: u64) -> usize {
+        if post_ids.is_empty() {
+            return 0;
+        }
+        let shard_idx = Self::shard_index(viewer_id);
+        let mut guard = self.shards[shard_idx].write();
+        let max_cap = self.max_impressions_per_user;
+        let history = guard
+            .viewers
+            .entry(viewer_id)
+            .or_insert_with(|| ViewerImpressionHistory::new(max_cap));
+        let mut recorded = 0usize;
+        for &pid in post_ids {
+            if history.record_impression_with_dedup(pid, now_secs, CLIENT_SEEN_DEDUP_WINDOW_SECS) {
+                recorded += 1;
+            }
+        }
+        if recorded > 0 {
+            if let Some(session) = guard.pagination_sessions.get_mut(&viewer_id) {
+                session.has_page_impressions = true;
+            }
+            self.client_seen_recorded
+                .fetch_add(recorded as u64, Ordering::Relaxed);
+        }
+        recorded
+    }
+
+    /// Applies strong suppression (`REQUEST_LESS_IMPRESSION_COUNT`) for posts explicitly flagged
+    /// with `app.bsky.feed.defs#requestLess`.
+    ///
+    /// Does not unilaterally activate the viewport-tracking lease so third-party clients that only
+    /// support "Show less like this" retain fallback seen tracking.
+    ///
+    /// Returns the number of suppressed posts recorded.
+    pub fn record_client_request_less(
+        &self,
+        viewer_id: u32,
+        post_ids: &[u32],
+        now_secs: u64,
+    ) -> usize {
+        if post_ids.is_empty() {
+            return 0;
+        }
+        let shard_idx = Self::shard_index(viewer_id);
+        let mut guard = self.shards[shard_idx].write();
+        let max_cap = self.max_impressions_per_user;
+        let history = guard
+            .viewers
+            .entry(viewer_id)
+            .or_insert_with(|| ViewerImpressionHistory::new(max_cap));
+        for &pid in post_ids {
+            history.record_request_less(pid, now_secs);
+        }
+        self.client_request_less_recorded
+            .fetch_add(post_ids.len() as u64, Ordering::Relaxed);
+        post_ids.len()
+    }
+
+    /// Records served impressions from `getFeedSkeleton` using hybrid client-aware logic:
+    ///
+    /// - If the viewer has an active `sendInteractions` lease, skips eager recording (letting real
+    ///   client viewport `interactionSeen` events drive impressions) while marking the Page-1
+    ///   pagination session served so scrolling to Page 2 remains stable.
+    /// - Otherwise (non-interaction clients or before first `sendInteractions` flush):
+    ///   - On Page 1 (`is_page1 == true`): debounces repeat refreshes within
+    ///     [`FALLBACK_PAGE1_COOLDOWN_SECS`] (`60s`) and caps recorded posts to the top
+    ///     [`FALLBACK_PAGE1_IMPRESSION_CAP`] (`12`) above-the-fold items so rapid Home-button
+    ///     clicking cannot burn deep into the candidate pool.
+    ///   - On paginated pages (`is_page1 == false`): records the full served page.
+    ///
+    /// Returns the number of impressions actually recorded.
+    pub fn record_served_impressions(
+        &self,
+        viewer_id: u32,
+        post_ids: &[u32],
+        is_page1: bool,
+        now_secs: u64,
+    ) -> usize {
+        let shard_idx = Self::shard_index(viewer_id);
+        let mut guard = self.shards[shard_idx].write();
+
+        // Viewport-driven clients report real seen items via `app.bsky.feed.sendInteractions`.
+        if guard
+            .client_interaction_leases
+            .get(&viewer_id)
+            .is_some_and(|&last_ts| {
+                now_secs.saturating_sub(last_ts) <= CLIENT_INTERACTION_LEASE_SECS
+            })
+        {
+            if is_page1 {
+                if let Some(session) = guard.pagination_sessions.get_mut(&viewer_id) {
+                    session.has_page_impressions = true;
+                }
+            }
+            return 0;
+        }
+
+        if post_ids.is_empty() {
+            return 0;
+        }
+
+        let to_record: &[u32] = if is_page1 {
+            if let Some(&last_ts) = guard.fallback_page1_last_recorded.get(&viewer_id) {
+                if now_secs >= last_ts
+                    && now_secs.saturating_sub(last_ts) < FALLBACK_PAGE1_COOLDOWN_SECS
+                {
+                    if let Some(session) = guard.pagination_sessions.get_mut(&viewer_id) {
+                        session.has_page_impressions = true;
+                    }
+                    return 0;
+                }
+            }
+            Self::upsert_bounded_timestamp(
+                &mut guard.fallback_page1_last_recorded,
+                viewer_id,
+                now_secs,
+                MAX_CLIENT_LEASES_PER_SHARD,
+            );
+            &post_ids[..post_ids.len().min(FALLBACK_PAGE1_IMPRESSION_CAP)]
+        } else {
+            post_ids
+        };
+
+        let max_cap = self.max_impressions_per_user;
+        let history = guard
+            .viewers
+            .entry(viewer_id)
+            .or_insert_with(|| ViewerImpressionHistory::new(max_cap));
+        for &pid in to_record {
+            history.record_impression(pid, now_secs);
+        }
+        if let Some(session) = guard.pagination_sessions.get_mut(&viewer_id) {
+            session.has_page_impressions = true;
+        }
+        to_record.len()
+    }
+
+    /// Increments the total client interaction event counter received via `sendInteractions`.
+    pub fn add_client_interactions_received(&self, count: u64) {
+        self.client_interactions_received
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Returns the number of viewers with an active `sendInteractions` lease at `now_secs`.
+    #[must_use]
+    pub fn active_client_interaction_viewers(&self, now_secs: u64) -> usize {
+        self.shards
+            .iter()
+            .map(|s| {
+                s.read()
+                    .client_interaction_leases
+                    .values()
+                    .filter(|&&ts| now_secs.saturating_sub(ts) <= CLIENT_INTERACTION_LEASE_SECS)
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Returns total client interactions received via `app.bsky.feed.sendInteractions`.
+    #[must_use]
+    pub fn client_interactions_received_count(&self) -> u64 {
+        self.client_interactions_received.load(Ordering::Relaxed)
+    }
+
+    /// Returns total viewport/engagement seen impressions recorded via `sendInteractions`.
+    #[must_use]
+    pub fn client_seen_recorded_count(&self) -> u64 {
+        self.client_seen_recorded.load(Ordering::Relaxed)
+    }
+
+    /// Returns total `requestLess` suppressions recorded via `sendInteractions`.
+    #[must_use]
+    pub fn client_request_less_recorded_count(&self) -> u64 {
+        self.client_request_less_recorded.load(Ordering::Relaxed)
     }
 
     /// Caches the full ranked post list computed on Page 1 (`cursor = None`) for a viewer.
@@ -748,6 +1102,8 @@ impl ImpressionStore {
     pub fn prune_expired(&self, now_secs: u64) {
         let cutoff = now_secs.saturating_sub(FATIGUE_WINDOW_SECS);
         let session_cutoff = now_secs.saturating_sub(PAGINATION_SESSION_TTL_SECS);
+        let lease_cutoff = now_secs.saturating_sub(CLIENT_INTERACTION_LEASE_SECS);
+        let fallback_cutoff = now_secs.saturating_sub(FALLBACK_PAGE1_COOLDOWN_SECS);
         for shard in &self.shards {
             let mut guard = shard.write();
             for history in guard.viewers.values_mut() {
@@ -757,6 +1113,12 @@ impl ImpressionStore {
             guard
                 .pagination_sessions
                 .retain(|_, s| s.created_at_secs >= session_cutoff);
+            guard
+                .client_interaction_leases
+                .retain(|_, &mut ts| ts >= lease_cutoff);
+            guard
+                .fallback_page1_last_recorded
+                .retain(|_, &mut ts| ts >= fallback_cutoff);
         }
     }
 
@@ -766,6 +1128,8 @@ impl ImpressionStore {
             let mut guard = shard.write();
             guard.viewers.clear();
             guard.pagination_sessions.clear();
+            guard.client_interaction_leases.clear();
+            guard.fallback_page1_last_recorded.clear();
         }
     }
 
@@ -781,6 +1145,9 @@ impl ImpressionStore {
                     ids |= &history.post_ids;
                 }
             }
+            for &viewer_id in guard.client_interaction_leases.keys() {
+                ids.insert(viewer_id);
+            }
         }
         ids
     }
@@ -791,6 +1158,7 @@ impl ImpressionStore {
             {
                 let mut guard = shard.write();
                 guard.pagination_sessions.clear();
+                guard.fallback_page1_last_recorded.clear();
                 let old_viewers = std::mem::take(&mut guard.viewers);
                 let mut new_viewers = AHashMap::with_capacity(old_viewers.len());
                 for (old_uid, mut history) in old_viewers {
@@ -804,6 +1172,17 @@ impl ImpressionStore {
                 }
                 new_viewers.shrink_to_fit();
                 guard.viewers = new_viewers;
+
+                let old_leases = std::mem::take(&mut guard.client_interaction_leases);
+                let mut new_leases = AHashMap::with_capacity(old_leases.len());
+                for (old_uid, ts) in old_leases {
+                    if let Some(&new_uid) = id_map.get(&old_uid) {
+                        debug_assert_eq!(Self::shard_index(new_uid), s);
+                        new_leases.insert(new_uid, ts);
+                    }
+                }
+                new_leases.shrink_to_fit();
+                guard.client_interaction_leases = new_leases;
             }
             std::thread::yield_now();
         }
@@ -1087,6 +1466,135 @@ impl Recommender {
             .record_impressions(viewer_id, post_ids, timestamp_secs);
     }
 
+    /// Records served post impressions from `getFeedSkeleton` using hybrid client-aware logic
+    /// (live `sendInteractions` lease bypass, fallback Page-1 debounce + above-the-fold cap).
+    ///
+    /// Returns the number of impressions actually recorded.
+    #[must_use]
+    pub fn record_served_impressions_by_did(
+        &self,
+        viewer_did: Option<&str>,
+        post_ids: &[u32],
+        is_page1: bool,
+        now_secs: u64,
+    ) -> usize {
+        let Some(did) = viewer_did else {
+            return 0;
+        };
+        let viewer_id = self.interner.intern(did);
+        self.impression_store
+            .record_served_impressions(viewer_id, post_ids, is_page1, now_secs)
+    }
+
+    /// Processes a batch of client-reported `app.bsky.feed.sendInteractions` events for an
+    /// authenticated viewer.
+    ///
+    /// - Caps processing at [`MAX_SEND_INTERACTIONS_BATCH`] items per request.
+    /// - Resolves post URIs strictly via [`StringInterner::lookup_id`] (never interning untrusted
+    ///   URIs from request payloads).
+    /// - Refreshes the viewer's viewport-tracking lease when the batch contains at least one
+    ///   `app.bsky.feed.defs#interactionSeen` event.
+    /// - Records seen impressions for `interactionSeen` and explicit engagement events
+    ///   (`interactionLike`, `interactionRepost`, `interactionReply`, `interactionQuote`,
+    ///   `interactionShare`, `clickthroughItem`) with short-window deduplication.
+    /// - Applies immediate strong suppression (`REQUEST_LESS_IMPRESSION_COUNT`) for `requestLess`
+    ///   after seen events so `requestLess` wins when both appear in the same batch.
+    pub fn apply_client_interactions(
+        &self,
+        viewer_did: &str,
+        interactions: &[FeedInteractionItem],
+        now_secs: u64,
+    ) -> ClientInteractionSummary {
+        let capped = &interactions[..interactions.len().min(MAX_SEND_INTERACTIONS_BATCH)];
+        if capped.is_empty() {
+            return ClientInteractionSummary::default();
+        }
+
+        self.impression_store
+            .add_client_interactions_received(capped.len() as u64);
+
+        let mut has_viewport_seen = false;
+        let mut seen_ids: Vec<u32> = Vec::new();
+        let mut request_less_ids: Vec<u32> = Vec::new();
+        let mut unknown_items = 0usize;
+
+        for entry in capped {
+            let Some(event) = entry.event.as_deref().map(str::trim) else {
+                continue;
+            };
+            let is_viewport_seen = event == "app.bsky.feed.defs#interactionSeen";
+            if is_viewport_seen {
+                has_viewport_seen = true;
+            }
+            let is_seen_event = is_viewport_seen
+                || matches!(
+                    event,
+                    "app.bsky.feed.defs#interactionLike"
+                        | "app.bsky.feed.defs#interactionRepost"
+                        | "app.bsky.feed.defs#interactionReply"
+                        | "app.bsky.feed.defs#interactionQuote"
+                        | "app.bsky.feed.defs#interactionShare"
+                        | "app.bsky.feed.defs#clickthroughItem"
+                );
+            let is_request_less = event == "app.bsky.feed.defs#requestLess";
+
+            if !is_seen_event && !is_request_less {
+                continue;
+            }
+
+            let Some(item_uri) = entry
+                .item
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                unknown_items += 1;
+                continue;
+            };
+
+            let Some(post_id) = self.interner.lookup_id(item_uri) else {
+                unknown_items += 1;
+                continue;
+            };
+
+            if is_request_less {
+                request_less_ids.push(post_id);
+            } else {
+                seen_ids.push(post_id);
+            }
+        }
+
+        let mut seen_recorded = 0usize;
+        let mut request_less_recorded = 0usize;
+
+        if has_viewport_seen || !seen_ids.is_empty() || !request_less_ids.is_empty() {
+            let viewer_id = self.interner.intern(viewer_did);
+            if has_viewport_seen {
+                self.impression_store
+                    .record_client_interaction_heartbeat(viewer_id, now_secs);
+            }
+            if !seen_ids.is_empty() {
+                seen_recorded = self
+                    .impression_store
+                    .record_client_seen(viewer_id, &seen_ids, now_secs);
+            }
+            if !request_less_ids.is_empty() {
+                request_less_recorded = self.impression_store.record_client_request_less(
+                    viewer_id,
+                    &request_less_ids,
+                    now_secs,
+                );
+            }
+        }
+
+        ClientInteractionSummary {
+            received: capped.len(),
+            seen_recorded,
+            request_less_recorded,
+            unknown_items,
+        }
+    }
+
     /// Evaluates recommendations for a viewer DID given algorithmic dials at an explicit unix timestamp in seconds.
     ///
     /// Executes the full 4-phase recommendation pipeline:
@@ -1244,11 +1752,7 @@ impl Recommender {
 
             let ceiling_scale = compute_unseen_ceiling_scale(&candidates, |idx, c| {
                 let mult = multipliers[idx];
-                if mult >= 1.0 {
-                    (c.score, true)
-                } else {
-                    (c.score * mult, false)
-                }
+                (c.score * mult, mult)
             });
 
             for (c, mult) in candidates.iter_mut().zip(multipliers) {
@@ -2249,7 +2753,7 @@ impl Recommender {
         let ceiling_scale = compute_unseen_ceiling_scale(&candidate_evals, |_, c| {
             (
                 c.score_breakdown.final_score,
-                c.score_breakdown.fatigue_penalty >= 1.0,
+                c.score_breakdown.fatigue_penalty,
             )
         });
         if ceiling_scale < 1.0 {

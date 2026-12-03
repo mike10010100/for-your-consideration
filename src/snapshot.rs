@@ -1097,6 +1097,66 @@ pub fn compact_memory_stores_with_impressions(
     }
 }
 
+/// Conditionally compacts all in-memory stores when dead strings exceed threshold.
+///
+/// Compacts [`StringInterner`], [`GraphStore`], [`UserPreferencesStore`], and
+/// [`crate::recommender::ImpressionStore`] ONLY when unreferenced dead strings meet both
+/// `min_dead_strings` and `min_dead_percent`% of total interned strings.
+///
+/// Collects the referenced ID bitmap once across graph, preferences, and impressions and skips
+/// the O(data) store rebuild when dead strings are below threshold, returning `None`.
+///
+/// Callers executing alongside live store writers (such as Jetstream ingestion or HTTP handlers)
+/// must hold the shared `compaction_gate` write lock across this call so no concurrent writer
+/// interns or mutates IDs while remapping is in progress.
+pub fn compact_memory_stores_if_needed_with_impressions(
+    interner: &StringInterner,
+    graph: &GraphStore,
+    preferences: &UserPreferencesStore,
+    impression_store: &crate::recommender::ImpressionStore,
+    min_dead_percent: usize,
+    min_dead_strings: usize,
+) -> Option<CompactionStats> {
+    let start = Instant::now();
+    let strings_before = interner.len();
+    if strings_before == 0 {
+        return None;
+    }
+
+    // 1. Collect all referenced string IDs across graph, preferences, and impressions
+    let mut referenced = graph.collect_referenced_ids();
+    preferences.collect_referenced_ids(&mut referenced);
+    referenced |= impression_store.collect_referenced_ids();
+
+    let live_strings = usize::try_from(referenced.len()).unwrap_or(usize::MAX);
+    let dead_strings = strings_before.saturating_sub(live_strings);
+    if dead_strings < min_dead_strings
+        || dead_strings.saturating_mul(100) < strings_before.saturating_mul(min_dead_percent)
+    {
+        return None;
+    }
+
+    // 2. Compact StringInterner in-place shard-by-shard, dropping dead strings and maps immediately
+    let id_map = interner.compact_referenced(&referenced);
+
+    // 3. Compact graph data structures with remapped IDs shard-by-shard
+    graph.compact(&id_map);
+
+    // 4. Compact user preferences with remapped IDs
+    preferences.remap(&id_map);
+
+    // 5. Compact impression store with remapped viewer & post IDs
+    impression_store.compact(&id_map);
+
+    let strings_after = interner.len();
+    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    Some(CompactionStats {
+        strings_before,
+        strings_after,
+        duration_ms,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 mod tests {
