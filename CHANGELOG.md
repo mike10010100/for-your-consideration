@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-03
+
+### Fixed
+
+- **Dashboard Publish Feed Default Description (`src/assets/dashboard.html`, `tests/dashboard_oauth_spa_tests.rs`)**:
+  - Restored the `"Customize your algorithm dials at https://<host>/dashboard"` sentence in `#publish-feed-desc` (accidentally dropped in the `v0.7.6` UI redesign) and dynamically populated `<host>` from the active `serviceDid` when opening the Publish Feed modal unless the user has manually edited the field.
+
+---
+
 ## [0.8.0] - 2026-12-02
 
 ### Added

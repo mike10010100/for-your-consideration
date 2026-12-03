@@ -301,6 +301,10 @@ async fn test_spa_contains_publish_feed_modal() {
         "SPA must contain description field"
     );
     assert!(
+        html.contains("Customize your algorithm dials at https://"),
+        "SPA default feed description must include the dashboard customization URL"
+    );
+    assert!(
         html.contains("id=\"publish-service-did\""),
         "SPA must contain service DID display field"
     );
