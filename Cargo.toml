@@ -27,7 +27,7 @@ skyauth = { version = "0.3.14", features = ["axum"] }
 skybase = { version = "0.1.13", default-features = false }
 
 # Memory Allocators
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 # Async Runtime & Concurrency
