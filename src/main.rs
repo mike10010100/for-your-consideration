@@ -62,6 +62,7 @@ const DEFAULT_SHUTDOWN_SAVE_TIMEOUT_SECS: u64 = 240;
 #[tokio::main]
 async fn main() -> Result<()> {
     // 0. Install process-wide Rustls crypto provider
+    #[allow(deprecated)] // ring crypto provider intentionally configured in Cargo.toml
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // 1. Initialize structured logging
