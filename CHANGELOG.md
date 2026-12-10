@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-10
+
+### Changed
+
+- **Dependency & Security Updates**:
+  - Upgraded `skybase` to `0.1.14` and `skyauth` to `0.3.15`.
+  - Upgraded `serde_json` to `1.0.157` (resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`), `tikv-jemallocator` to `0.8`, `rustls` to `0.23.48`, `rustls-webpki` to `0.103.17`, `webpki-roots` to `1.0.12`, `http` to `1.6.0`, `sha2` to `0.11.3`, `rand` to `0.10.4`, `ahash` to `0.8.16`, `arc-swap` to `1.9.5`, `crc32fast` to `1.5.6`, and `rustls-pki-types` to `1.16.0`.
+  - Added `#[allow(deprecated)]` for intentional `rustls::crypto::ring::default_provider()` configuration under `rustls 0.23.48`, and exempted Dependabot PRs from the SemVer/CHANGELOG PR gate.
+
 ## [0.8.1] - 2026-12-03
 
 ### Fixed

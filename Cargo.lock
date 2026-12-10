@@ -544,7 +544,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "for-your-consideration"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1817,9 +1817,9 @@ dependencies = [
 
 [[package]]
 name = "skyauth"
-version = "0.3.14"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e76d48dc59d7e537dc5487a617651645b8fc30c1a9f18ce1b687a91a4dea46f"
+checksum = "ad25aedae5a0412a6f56b8a01fae5aa781409b7913bfab9dc02d8ae92298a8cc"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -1849,9 +1849,9 @@ dependencies = [
 
 [[package]]
 name = "skybase"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d20aa4328ef3fe638386349f043dda706a4e14996532f12eaffff915ab29ffd4"
+checksum = "d7d71b044c9d75501b1a572cfba65dc43575bb7cef6be25bdee68517459e70e7"
 dependencies = [
  "futures-util",
  "parking_lot 0.12.5",
