@@ -84,7 +84,7 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install cargo-nextest & cargo-llvm-cov
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-nextest,cargo-llvm-cov
 
