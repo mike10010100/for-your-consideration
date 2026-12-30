@@ -903,21 +903,13 @@ pub fn load_snapshot_with_impressions(
             let science = stream.read_f32()?;
             let news = stream.read_f32()?;
             let culture = stream.read_f32()?;
-            let include_replies = if version >= 3 {
-                stream.read_u8()? != 0
-            } else {
-                false
-            };
+            let include_replies = version >= 3 && stream.read_u8()? != 0;
             let min_likes = if version >= 4 {
                 stream.read_u32()?
             } else {
                 DEFAULT_MIN_LIKES
             };
-            let no_nsfw = if version >= 5 {
-                stream.read_u8()? != 0
-            } else {
-                false
-            };
+            let no_nsfw = version >= 5 && stream.read_u8()? != 0;
             let updated_at_secs = stream.read_u64()?;
 
             let dials = UserDials {
