@@ -88,7 +88,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 
 # 3. Run all unit and integration test suites
-cargo test --all-targets
+cargo nextest run --all-targets
 
 # 4. Run documentation tests
 cargo test --doc
@@ -97,7 +97,7 @@ cargo test --doc
 cargo deny check
 
 # 6. Test coverage gate (must maintain >= 80% line coverage)
-cargo llvm-cov --all-targets --fail-under-lines 80 --summary-only
+cargo llvm-cov nextest --lib --bins --tests --fail-under-lines 80 --summary-only
 
 # 7. Verify Semantic Version bump & CHANGELOG entry
 ./scripts/check_version_bump.sh
