@@ -326,6 +326,8 @@ impl CommitLagDetector {
 
     /// Returns whether the rolling sample window has reached its configured size.
     #[must_use]
+    // VecDeque::len became const in Rust 1.101; allow so Rust 1.100 builds stay clean.
+    #[allow(clippy::missing_const_for_fn)]
     pub fn is_window_full(&self) -> bool {
         self.window.len() >= self.window_size
     }

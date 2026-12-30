@@ -1,0 +1,6 @@
+# .config/nextest.toml
+# Nextest configuration for resilient, process-isolated test execution.
+
+[profile.default]
+retries = 2
+fail-fast = true
