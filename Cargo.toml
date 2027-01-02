@@ -28,7 +28,7 @@ skybase = { version = "0.1.14", default-features = false }
 
 # Memory Allocators
 tikv-jemallocator = { version = "0.8", optional = true }
-mimalloc = { version = "0.1", default-features = false, optional = true }
+mimalloc = { version = "3.7", default-features = false, optional = true }
 
 # Async Runtime & Concurrency
 tokio = { version = "1.53.3", features = ["full"] }
